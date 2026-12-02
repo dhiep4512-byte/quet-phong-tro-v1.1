@@ -1,0 +1,331 @@
+import base64
+import hashlib
+import time
+from pathlib import Path
+from typing import List, Dict, Any, Optional
+from urllib.parse import unquote_to_bytes
+
+import src.zalo_collector as zalo_collector
+from src.zalo_pairing import (
+    MAX_IMAGE_SIZE_BYTES,
+    MIN_PHOTO_DIMENSION,
+    is_ignored_image_url,
+    _safe_print,
+)
+
+def _save_message_images(
+    request_context,
+    bubble,
+    group_name: str,
+    raw_text: str = "",
+    exclude_urls: Optional[set] = None,
+    include_context: bool = False,
+) -> tuple:
+    images = []
+    errors = []
+    seen_urls = set()
+
+    try:
+        image_infos = bubble.evaluate(
+            """async (bubble) => {
+                const selector =
+                    'img, [style*="background-image"], [data-src], ' +
+                    '[data-original], [data-lazy-src], [data-image], [data-url], ' +
+                    '[data-origin-src], [data-orig], [data-hd], [data-download-url], source[srcset], ' +
+                    '.photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture';
+                const messageSelector =
+                    '.message-view, .chat-item, .card--text, ' +
+                    'div[id^="msg_"], .content-bubble, .chat-message';
+                const messageNodes = Array.from(
+                    document.querySelectorAll(messageSelector)
+                );
+                const elements = Array.from(
+                    bubble.querySelectorAll(selector)
+                );
+
+                // Nếu bubble chứa cụm nhiều ảnh (album / grid > 2 ảnh), cuộn qua từng ảnh để kích hoạt lazy-load
+                if (elements.length > 2) {
+                    for (const el of elements) {
+                        try {
+                            el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                        } catch (e) {}
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 800));
+                }
+
+                return Promise.all(elements.map(async (element) => {
+                    try {
+                        const srcset = element.getAttribute('srcset');
+                        const srcsetUrl = srcset
+                            ? srcset.split(',')[0].trim().split(/\\s+/)[0]
+                            : null;
+                        const rect = element.getBoundingClientRect();
+                        let bgUrl = null;
+                        try {
+                            const bg = getComputedStyle(element).backgroundImage || '';
+                            const match = bg.match(/url\\(["']?(.*?)["']?\\)/);
+                            if (match && match[1]) {
+                                bgUrl = match[1].replace(/&quot;/g, '').replace(/["']/g, '').trim();
+                            }
+                        } catch (e) {}
+                        let rawSrc = (element.currentSrc || element.getAttribute('src') || '').trim();
+                        let isPlaceholder = !rawSrc || rawSrc.startsWith('data:image/svg') || rawSrc.includes('R0lGODlhAQAB');
+                        if (isPlaceholder) {
+                            try {
+                                element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                            } catch (e) {}
+                            await new Promise((resolve) => setTimeout(resolve, 300));
+                            rawSrc = (element.currentSrc || element.getAttribute('src') || '').trim();
+                            isPlaceholder = !rawSrc || rawSrc.startsWith('data:image/svg') || rawSrc.includes('R0lGODlhAQAB');
+                        }
+                        const dataSrc = element.getAttribute('data-src') ||
+                            element.getAttribute('data-original') ||
+                            element.getAttribute('data-lazy-src') ||
+                            element.getAttribute('data-image') ||
+                            element.getAttribute('data-url') ||
+                            element.getAttribute('data-origin-src') ||
+                            element.getAttribute('data-orig') ||
+                            element.getAttribute('data-hd') ||
+                            element.getAttribute('data-download-url') ||
+                            srcsetUrl ||
+                            bgUrl;
+                        const src = (!isPlaceholder ? rawSrc : '') || dataSrc || rawSrc;
+                        let sourceText = '';
+                        let sourceBubbleIndex = -1;
+                        let ancestor = element.parentElement;
+                        while (ancestor && ancestor !== document.body) {
+                            if (ancestor.matches(messageSelector)) {
+                            const ancestorIndex = messageNodes.indexOf(
+                                ancestor
+                            );
+                            if (
+                                sourceBubbleIndex < 0
+                                && ancestorIndex >= 0
+                            ) {
+                                sourceBubbleIndex = ancestorIndex;
+                            }
+                                const text = (ancestor.innerText || '').trim();
+                                if (text.length >= 15) {
+                                    sourceText = text;
+                                if (ancestorIndex >= 0) {
+                                    sourceBubbleIndex = ancestorIndex;
+                                }
+                                    break;
+                                }
+                            }
+                            ancestor = ancestor.parentElement;
+                        }
+                        let embeddedDataUrl = null;
+                        if (src && src.startsWith('data:')) {
+                            embeddedDataUrl = src;
+                        } else if (src && src.startsWith('blob:')) {
+                            const fetchPromise = fetch(src);
+                            const timeoutPromise = new Promise((_, reject) =>
+                                setTimeout(() => reject(new Error('Tải ảnh blob quá thời gian (timeout)')), 4000)
+                            );
+                            const response = await Promise.race([fetchPromise, timeoutPromise]);
+                            if (!response.ok) {
+                                throw new Error(
+                                    `Ảnh blob trả về HTTP ${response.status}.`
+                                );
+                            }
+                            const blob = await response.blob();
+                            embeddedDataUrl = await new Promise(
+                                (resolve, reject) => {
+                                    const reader = new FileReader();
+                                    reader.onload = () => resolve(reader.result);
+                                    reader.onerror = () => reject(reader.error);
+                                    reader.readAsDataURL(blob);
+                                }
+                            );
+                        }
+                        return {
+                            src,
+                            embeddedDataUrl,
+                            width: element.naturalWidth || element.width ||
+                                rect.width || 0,
+                            height: element.naturalHeight || element.height ||
+                                rect.height || 0,
+                            sourceText,
+                            sourceBubbleIndex
+                        };
+                    } catch (error) {
+                        return { error: error.message || String(error) };
+                    }
+                }));
+            }"""
+        )
+    except Exception as error:
+        return images, [f"Không thể đọc ảnh trong vùng tin: {error}"]
+
+    for image_index, image_info in enumerate(image_infos):
+        try:
+            if isinstance(image_info, dict) and image_info.get("error"):
+                errors.append(
+                    f"Không thể tải/lưu một ảnh: {image_info['error']}"
+                )
+                continue
+            if isinstance(image_info, dict):
+                src = image_info.get("src")
+                width = image_info.get("width", 0)
+                height = image_info.get("height", 0)
+                embedded_data_url = image_info.get("embeddedDataUrl")
+            else:
+                src = image_info
+                width = 0
+                height = 0
+                embedded_data_url = None
+            is_embedded = bool(
+                src and src.startswith(("data:", "blob:"))
+            )
+            if not is_embedded and (
+                (not width and not height)
+                or (width and width < MIN_PHOTO_DIMENSION)
+                or (height and height < MIN_PHOTO_DIMENSION)
+            ):
+                continue
+            elif is_embedded and (
+                (width and width < MIN_PHOTO_DIMENSION)
+                or (height and height < MIN_PHOTO_DIMENSION)
+            ):
+                continue
+            if (
+                not src
+                or src in seen_urls
+                or src in (exclude_urls or set())
+                or (is_ignored_image_url(src) and not is_embedded)
+            ):
+                continue
+            seen_urls.add(src)
+
+            image_data = {
+                "url": "" if is_embedded else src,
+                "path": "",
+            }
+            if include_context and isinstance(image_info, dict):
+                image_data["source_text"] = image_info.get("sourceText", "")
+                source_bubble_index = image_info.get("sourceBubbleIndex")
+                if (
+                    isinstance(source_bubble_index, int)
+                    and source_bubble_index >= 0
+                ):
+                    image_data["source_bubble_index"] = (
+                        source_bubble_index
+                    )
+            # Đặt target_image_dir trước (cần cho cả embedded lẫn remote)
+            target_image_dir = zalo_collector.IMAGE_DIR
+            if is_embedded:
+                image_data["source_url"] = src
+                if not embedded_data_url or "," not in embedded_data_url:
+                    errors.append("Không đọc được dữ liệu ảnh nhúng trong Zalo.")
+                    continue
+                header, encoded_data = embedded_data_url.split(",", 1)
+                content_type = header[5:].split(";", 1)[0].strip().lower()
+                try:
+                    if ";base64" in header.casefold():
+                        image_bytes = base64.b64decode(
+                            encoded_data, validate=True
+                        )
+                    else:
+                        image_bytes = unquote_to_bytes(encoded_data)
+                except (ValueError, base64.binascii.Error) as error:
+                    errors.append(f"Dữ liệu ảnh nhúng không hợp lệ: {error}")
+                    continue
+                filename_stem = hashlib.sha256(image_bytes).hexdigest()
+            else:
+                target_image_dir = zalo_collector.IMAGE_DIR
+                identity = f"{group_name}\0{raw_text}\0{image_index}\0{src}"
+                filename_stem = hashlib.sha256(
+                    identity.encode("utf-8")
+                ).hexdigest()
+                existing_path = next(
+                    (
+                        target_image_dir / f"{filename_stem}{extension}"
+                        for extension in (
+                            ".jpg", ".png", ".webp", ".gif", ".bmp"
+                        )
+                        if (target_image_dir / f"{filename_stem}{extension}").is_file()
+                    ),
+                    None,
+                )
+                if existing_path:
+                    image_data["path"] = existing_path.relative_to(
+                        target_image_dir.parent.parent
+                    ).as_posix()
+                    images.append(image_data)
+                    continue
+
+                response = request_context.get(src, timeout=3000)
+                if not response.ok:
+                    errors.append(f"Ảnh trả về HTTP {response.status}.")
+                    images.append(image_data)
+                    continue
+
+                content_type = response.headers.get(
+                    "content-type", ""
+                ).split(";")[0].strip().lower()
+                if not content_type.startswith("image/"):
+                    errors.append(
+                        "Liên kết trong tin nhắn không trả về dữ liệu ảnh."
+                    )
+                    images.append(image_data)
+                    continue
+
+                content_length = response.headers.get("content-length")
+                if (
+                    content_length
+                    and int(content_length) > MAX_IMAGE_SIZE_BYTES
+                ):
+                    errors.append("Ảnh vượt quá giới hạn lưu 20 MB.")
+                    images.append(image_data)
+                    continue
+
+                image_bytes = response.body()
+
+            if not image_bytes:
+                errors.append("Ảnh tải về không có dữ liệu.")
+                if not is_embedded:
+                    images.append(image_data)
+                continue
+            if len(image_bytes) > MAX_IMAGE_SIZE_BYTES:
+                errors.append("Ảnh vượt quá giới hạn lưu 20 MB.")
+                if not is_embedded:
+                    images.append(image_data)
+                continue
+
+            if content_type == "image/jpg":
+                content_type = "image/jpeg"
+
+            extensions = {
+                "image/jpeg": ".jpg",
+                "image/png": ".png",
+                "image/webp": ".webp",
+                "image/gif": ".gif",
+                "image/bmp": ".bmp",
+            }
+            extension = extensions.get(content_type)
+            if not extension:
+                errors.append(f"Định dạng ảnh không hỗ trợ: {content_type}.")
+                if not is_embedded:
+                    images.append(image_data)
+                continue
+
+            if is_embedded:
+                existing_path = target_image_dir / f"{filename_stem}{extension}"
+                if existing_path.is_file():
+                    image_data["path"] = existing_path.relative_to(
+                        target_image_dir.parent.parent
+                    ).as_posix()
+                    images.append(image_data)
+                    continue
+
+            image_path = target_image_dir / f"{filename_stem}{extension}"
+            target_image_dir.mkdir(parents=True, exist_ok=True)
+            if not image_path.exists():
+                image_path.write_bytes(image_bytes)
+            image_data["path"] = image_path.relative_to(target_image_dir.parent.parent).as_posix()
+            images.append(image_data)
+        except Exception as error:
+            errors.append(f"Không thể tải/lưu một ảnh: {error}")
+
+    return images, errors

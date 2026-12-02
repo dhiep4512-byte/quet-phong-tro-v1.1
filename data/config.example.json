@@ -1,0 +1,17 @@
+{
+  "google_sheets_mode": "webhook",
+  "google_sheets_webhook_url": "",
+  "google_sheets_webhook_token": "",
+  "google_sheets_spreadsheet_id": "",
+  "google_sheets_sheet_name": "DanhSachPhongTro",
+  "facebook_enabled": true,
+  "facebook_page_id": "",
+  "facebook_access_token": "",
+  "threads_enabled": true,
+  "threads_user_id": "",
+  "threads_access_token": "",
+  "contact_phone_override": "",
+  "zalo_target_groups": [],
+  "auto_publish": false,
+  "zalo_headless": false
+}

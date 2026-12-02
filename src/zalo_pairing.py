@@ -1,0 +1,783 @@
+import base64
+import hashlib
+import re
+import difflib  # for text similarity
+import time
+import unicodedata
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import List, Dict, Any, Callable, Optional
+from urllib.parse import unquote_to_bytes, urlparse
+
+# ---------------------------------------------------------------------------
+# Helper utilities for image‑handling robustness (added per plan)
+# ---------------------------------------------------------------------------
+import difflib  # for lightweight text similarity
+
+def _text_similarity(a: str, b: str) -> float:
+    """Return a similarity ratio between two strings (0‑1).
+    Uses difflib.SequenceMatcher which is part of the stdlib.
+    """
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+def _log_image_issue(level: str, description: str, raw_text: str, img_count: int) -> None:
+    """Append a line to logs/image_issues.log.
+    level: e.g. "WARN" or "MISMATCH".
+    description: short message.
+    raw_text: snippet of the related message (first 50 chars).
+    img_count: number of images involved.
+    """
+    from datetime import datetime
+    log_dir = Path(__file__).resolve().parent.parent / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "image_issues.log"
+    snippet = raw_text.replace("\n", " ")[:50].replace('"', '')
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{timestamp}] {level}: {description} – raw_text=\"{snippet}\" – images={img_count}\n"
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(line)
+
+from src.local_processor import (
+    is_ignorable_message,
+    is_sender_metadata_message,
+    parse_zalo_message_time,
+)
+from src.database import (
+    compute_hash,
+    get_existing_message_hashes,
+    get_last_scan_time,
+    set_last_scan_time,
+    VIETNAM_TIMEZONE,
+)
+
+SESSION_DIR = Path(__file__).resolve().parent.parent / "data" / "zalo_session"
+IMAGE_DIR = Path(__file__).resolve().parent.parent / "data" / "zalo_images"
+MAX_IMAGE_SIZE_BYTES = 20 * 1024 * 1024
+MIN_PHOTO_DIMENSION = 48
+MAX_IMAGES_PER_ROOM = 12
+PRECEDING_IMAGE_GROUPS = {
+    "star homes 3 - nguồn hàng",
+    "nguồn hàng 3m home",
+    "nguồn hàng 3m home (04)",
+}
+FOLLOWING_IMAGE_GROUPS = {
+    "nguồn hàng - lan gấu home",
+    "new homes 03",
+    "333 housing- tổng kho phòng trọ hn",
+    "nguồn phòng nv home",
+    "nguồn trọ 333land",
+    "nguồn phòng - ctv - th homes",
+}
+PAGE_IMAGE_ADJACENCY_GAPS = {
+    "nguồn phòng - ctv - th homes": 2,
+    # NV HOME: có thể có 5-10 ảnh, video duration 00:xx, reaction, sticker mèo xen kẽ
+    "nguồn phòng nv home": 15,
+    # LAN GẤU HOME: có video 00:xx, chia trục 01, trục 02 và nhiều ảnh đi sau
+    "nguồn hàng - lan gấu home": 25,
+    # NEW HOMES 03: có nhãn Trục 01, Trục 02 và nhiều chùm ảnh theo sau
+    "new homes 03": 15,
+    # 333 HOUSING: có video 00:xx và nhiều ảnh đi sau
+    "333 housing- tổng kho phòng trọ hn": 10,
+    # 333LAND: có video 00:xx và nhiều ảnh đi sau
+    "nguồn trọ 333land": 10,
+    # STAR HOMES 3: ảnh gửi trước tin text, có thể nhiều bubble ảnh/video liên tiếp
+    "star homes 3 - nguồn hàng": 10,
+    # 3M HOME: ảnh gửi trước tin text, có thể nhiều bubble ảnh/video liên tiếp
+    "nguồn hàng 3m home": 10,
+    "nguồn hàng 3m home (04)": 10,
+}
+
+
+def is_ignored_image_url(url: str) -> bool:
+    if not url:
+        return False
+    host = (urlparse(url).hostname or "").casefold()
+    path = urlparse(url).path.casefold()
+    lowered_url = url.casefold()
+    return (
+        lowered_url.startswith(("data:", "blob:"))
+        or "avatar" in lowered_url
+        or "emoji" in lowered_url
+        or "sticker" in lowered_url
+        or "iconlike" in path
+        or path.startswith("/api/emoticon/")
+        or path.startswith("/images/stickers/")
+        or "/ic_pin_" in path
+        or host.endswith(("ava-talk.zadn.vn", "qr-talk.zdn.vn"))
+        or host == "stc-chat.zdn.vn"
+    )
+
+
+def _safe_print(message: str) -> None:
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        escaped = str(message).encode("ascii", "backslashreplace").decode("ascii")
+        print(escaped)
+
+
+def _normalize_group_label(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value)
+    value = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", value)
+    value = value.translate(str.maketrans({
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2212": "-",
+    }))
+    value = re.sub(r"\s*-\s*", "-", value)
+    return " ".join(value.split()).casefold()
+
+
+def _group_label_matches(candidate_text: str, group_name: str) -> bool:
+    target = _normalize_group_label(group_name)
+    for line in candidate_text.splitlines():
+        label = _normalize_group_label(line)
+        start = label.find(target)
+        if start < 0:
+            continue
+        prefix = label[:start]
+        suffix = label[start + len(target):]
+        unread_badge = re.fullmatch(r"\s*(?:\(\d+\+?\)|\d+\+?)\s*", suffix)
+        if not any(char.isalnum() for char in prefix + suffix) or unread_badge:
+            return True
+    return False
+
+
+def _group_label_is_truncated_match(candidate_text: str, group_name: str) -> bool:
+    target = _normalize_group_label(group_name)
+    min_prefix_len = min(12, max(6, len(target) - 3))
+    for line in candidate_text.splitlines():
+        label = _normalize_group_label(line)
+        label = re.sub(r"\s+\d+\+?\s*$", "", label)
+        if label.endswith("..."):
+            prefix = label[:-3].rstrip()
+        elif label.endswith("…"):
+            prefix = label[:-1].rstrip()
+        else:
+            continue
+        if len(prefix) >= min_prefix_len and target.startswith(prefix):
+            return True
+    return False
+
+
+def _is_image_attachment_metadata(raw_text: str) -> bool:
+    media_labels = {
+        "ảnh", "hình ảnh", "image", "photo", "video", "hd", "original",
+        "gửi ảnh original", "gửi ảnh hd", "xem ảnh gốc", "ảnh gốc"
+    }
+    reaction_pattern = re.compile(
+        r"/-[A-Za-z]+|:[()><oODPpdSshH=~-]+|<3|(?<!\w):[-=]?[A-Za-z]+|:[()]+",
+        re.IGNORECASE,
+    )
+    content_lines = []
+    for line in raw_text.replace("\xa0", " ").splitlines():
+        line = line.strip()
+        if not line or line.casefold() == "tin nhắn":
+            continue
+        cleaned_line = reaction_pattern.sub("", line).strip()
+        cleaned_line = re.sub(
+            r"^(?:hd|original|ảnh gốc)\s*\|?\s*",
+            "",
+            cleaned_line,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not cleaned_line:
+            continue
+        # Bỏ qua dòng giờ/phút hoặc số đếm reaction (ví dụ '1', '2', '11')
+        if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", cleaned_line) or re.fullmatch(r"\d+", cleaned_line):
+            continue
+        if cleaned_line.strip("[]() ").casefold() in media_labels:
+            continue
+        content_lines.append(line)
+
+    content = "\n".join(content_lines)
+    return not content or is_sender_metadata_message(content)
+
+
+def _is_chat_page_transcript(raw_text: str) -> bool:
+    lines = [
+        line.strip().casefold()
+        for line in str(raw_text or "").replace("\xa0", " ").splitlines()
+        if line.strip()
+    ]
+    if not lines or lines[0] != "tin nhắn":
+        return False
+
+    marker_count = 0
+    for line in lines:
+        if line in {"hôm nay", "hôm qua"}:
+            marker_count += 1
+        elif re.fullmatch(r"\+\s*\d+\s+ghim", line):
+            marker_count += 1
+        elif "tin nhắn đã được thu hồi" in line or line == "đã thu hồi":
+            marker_count += 1
+        elif re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", line):
+            marker_count += 1
+
+    return marker_count >= 3
+
+
+def _click_exact_group(page, group_name: str) -> None:
+    for attempt in range(8):
+        matches = page.get_by_text(group_name, exact=True)
+        for group_element in matches.all():
+            if group_element.is_visible():
+                group_element.click(timeout=2000)
+                return
+
+        candidates = [page.get_by_text(group_name, exact=False)]
+        candidates.extend(
+            page.locator(selector)
+            for selector in (".conv-item", ".search-item", "div[data-id]")
+        )
+        truncated_matches = {}
+        for locator in candidates:
+            for group_element in locator.all():
+                if not group_element.is_visible():
+                    continue
+                candidate_text = group_element.inner_text()
+                if (
+                    isinstance(candidate_text, str)
+                    and _group_label_matches(candidate_text, group_name)
+                ):
+                    group_element.click(timeout=2000)
+                    return
+                if (
+                    isinstance(candidate_text, str)
+                    and _group_label_is_truncated_match(candidate_text, group_name)
+                ):
+                    truncated_matches.setdefault(
+                        _normalize_group_label(candidate_text), group_element
+                    )
+
+        if len(truncated_matches) == 1:
+            next(iter(truncated_matches.values())).click(timeout=2000)
+            return
+
+        if attempt < 7:
+            time.sleep(0.5)
+
+    raise RuntimeError(f"Không tìm thấy nhóm khớp chính xác: {group_name}")
+
+
+def _image_content_hash(image: Dict[str, Any]) -> Optional[str]:
+    if image.get("sha256"):
+        return str(image["sha256"])
+    path_str = image.get("path")
+    if not path_str:
+        return None
+    try:
+        file_path = Path(path_str)
+        if file_path.is_file():
+            return hashlib.sha256(file_path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return None
+
+
+def _dedupe_images(
+    images: List[Dict[str, Any]],
+    max_images: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    unique_images = []
+    seen_identities = set()
+    seen_hashes = set()
+    for image in images:
+        if max_images is not None and len(unique_images) >= max_images:
+            break
+        identities = [
+            value
+            for value in (
+                image.get("path"),
+                image.get("url"),
+                image.get("source_url"),
+            )
+            if value
+        ]
+        if any(identity in seen_identities for identity in identities):
+            continue
+        content_hash = _image_content_hash(image)
+        if content_hash and content_hash in seen_hashes:
+            continue
+        if not identities and not content_hash:
+            continue
+        seen_identities.update(identities)
+        if content_hash:
+            seen_hashes.add(content_hash)
+        unique_images.append(image)
+    return unique_images
+
+
+def _unmatched_image_message(
+    group_name: str,
+    source_messages: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    images = _dedupe_images(
+        [
+            image
+            for message in source_messages
+            for image in message.get("images", [])
+        ]
+    )
+    errors = [
+        error
+        for message in source_messages
+        for error in message.get("image_errors", [])
+    ]
+    if not images and not errors:
+        return None
+    return {
+        "group_name": group_name,
+        "sender": "Thành viên nhóm",
+        "raw_text": "\n".join(
+            message.get("raw_text", "").strip()
+            for message in source_messages
+            if message.get("raw_text", "").strip()
+        ),
+        "images": images,
+        "image_errors": errors,
+        "_unmatched_images": True,
+    }
+
+
+def _normalize_message_text(text: str) -> str:
+    lines = [
+        line.strip()
+        for line in str(text or "").replace("\xa0", " ").splitlines()
+        if line.strip()
+    ]
+    if lines and lines[0].casefold() == "a":
+        lines.pop(0)
+    lines = [
+        re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "", line).strip()
+        for line in lines
+    ]
+    return " ".join(" ".join(lines).split()).casefold()
+
+
+def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
+    """Kiểm tra xem một tin nhắn có phải là ranh giới của một bài đăng / bảng giá khác
+    so với bài đăng hiện đang gom ảnh hay không."""
+    if not text or not current_target_text:
+        return False
+
+    norm_text = _normalize_message_text(text)
+    norm_target = _normalize_message_text(current_target_text)
+
+    # 1. Bảng giá dịch vụ của tòa nhà khác hoặc bài độc lập
+    if re.search(r"\bbảng\s*giá(?:\s*dịch\s*vụ)?\b", norm_text):
+        target_first_line = norm_target.splitlines()[0] if norm_target.splitlines() else ""
+        if "bảng giá" not in target_first_line:
+            return True
+
+    # 2. Mở đầu bài đăng phòng trọ mới với các biểu tượng hoặc tiêu đề đặc trưng
+    new_post_indicators = [
+        r"^(?:💰|🏡|🏠|🎯|📍|🏢|🏬|🌹|🌷|🌺|✨|\ud83c\udf39)\s*(?:phòng|căn\s*hộ|studio|ccmn|khu|\d+\s*%|mã|địa\s*chỉ|tưng\s*bừng|chỉ\s*còn|còn\s*duy\s*nhất)",
+        r"^(?:mã|ma)\s*[:\-]?\s*[a-z0-9_\-]+",
+        r"^(?:tưng\s*bừng\s*khai\s*trương|khai\s*trương\s*toà\s*nhà|chỉ\s*còn\s*duy\s*nhất|còn\s*duy\s*nhất\s*\d*\s*phòng)",
+    ]
+    for pattern in new_post_indicators:
+        if re.search(pattern, norm_text):
+            return True
+
+    # 3. Mã tin khác nhau (ví dụ Ts496 vs Ts975, NVH389 vs NVH401)
+    codes_msg = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_text))
+    codes_target = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_target))
+    if codes_msg and codes_target and not (codes_msg & codes_target):
+        return True
+
+    # 4. So sánh địa chỉ / tên ngõ / tên đường chi tiết
+    def _extract_locations(t_str: str) -> set:
+        locs = set()
+        for m in re.findall(r"(?:địa\s*chỉ|dia\s*chi)\s*[:\-]?\s*([^\n\r\.\–\-]+)", t_str):
+            clean = m.strip()
+            for part in clean.split(","):
+                part_clean = part.strip()
+                if len(part_clean) >= 4 and not re.fullmatch(r"số\s*\d+[a-z]?", part_clean):
+                    locs.add(part_clean)
+        for m in re.findall(
+            r"\b(?:ngõ|ngách|đường|phố|hẻm)\s+([0-9a-z\s/]{3,30}?)(?=[,\n\.\-\(\)]|\s+(?:oto|ô\s*tô|oto\s*đỗ|giá|p\d|phòng|$))",
+            t_str,
+        ):
+            loc_clean = m.strip()
+            if len(loc_clean) >= 3 and not re.fullmatch(r"\d+", loc_clean):
+                locs.add(loc_clean)
+        return locs
+
+    locs_msg = _extract_locations(norm_text)
+    locs_target = _extract_locations(norm_target)
+    if locs_msg and locs_target:
+        has_overlap = any(loc in norm_target for loc in locs_msg) or any(loc in norm_text for loc in locs_target)
+        if not has_overlap:
+            return True
+
+    return False
+
+
+def _attach_preceding_images(
+    messages: List[Dict[str, Any]],
+) -> tuple:
+    pending_messages = []
+    paired_messages = []
+    unmatched_messages = []
+    for source_message in messages:
+        if source_message.get("_is_boundary_only"):
+            pending_messages = []
+            continue
+        message = dict(source_message)
+        if not message.pop("_is_text_candidate", False):
+            if message.get("images") or message.get("image_errors"):
+                pending_messages.append(message)
+            continue
+
+        # Kiểm tra xem trong pending_messages có tin nào thuộc bài khác không
+        # Nếu message là text candidate nhưng không có ảnh nào và không có lỗi ảnh, ghi cảnh báo và log
+        if not message.get("images") and not message.get("image_errors"):
+            _safe_print(f"[WARN] Message '{message.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
+            _log_image_issue("WARN", "Missing images for text candidate", message.get('raw_text',''), 0)
+
+        # Nếu message là text candidate nhưng không có ảnh nào và không có lỗi ảnh, ghi cảnh báo
+        if not message.get("images") and not message.get("image_errors"):
+            _safe_print(f"[WARN] Message '{message.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
+        valid_pending = []
+        for pending in pending_messages:
+            p_text = pending.get("raw_text", "")
+            if _is_different_listing_boundary(p_text, message.get("raw_text", "")):
+                # Tin pending này là bài khác -> gửi những pending trước đó ra unmatched
+                unmatched = _unmatched_image_message(
+                    pending.get("group_name", ""),
+                    valid_pending + [pending],
+                )
+                if unmatched:
+                    unmatched_messages.append(unmatched)
+                valid_pending = []
+            else:
+                valid_pending.append(pending)
+
+        message["images"] = _dedupe_images(
+            [
+                image
+                for pending in valid_pending
+                for image in pending.get("images", [])
+            ]
+            + message.get("images", []),
+            max_images=MAX_IMAGES_PER_ROOM,
+        )
+        message["image_errors"] = [
+            error
+            for pending in valid_pending
+            for error in pending.get("image_errors", [])
+        ] + message.get("image_errors", [])
+        pending_messages = []
+        paired_messages.append(message)
+    if pending_messages:
+        unmatched = _unmatched_image_message(
+            pending_messages[0].get("group_name", ""),
+            pending_messages,
+        )
+        if unmatched:
+            unmatched_messages.append(unmatched)
+    return paired_messages, unmatched_messages
+
+
+def _attach_following_images(
+    messages: List[Dict[str, Any]],
+) -> tuple:
+    paired_messages = []
+    unmatched_messages = []
+    current_target = None
+    previous_target = None
+
+    for source_message in messages:
+        if source_message.get("_is_boundary_only"):
+            pending_messages = []
+            continue
+        message = dict(source_message)
+        message["images"] = list(source_message.get("images", []))
+        message["image_errors"] = list(source_message.get("image_errors", []))
+        if message.pop("_is_text_candidate", False):
+            # New: warn if this text candidate ends up without any images
+            if not message.get("images") and not message.get("image_errors"):
+                _safe_print(f"[WARN] Text candidate '{message.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
+            previous_target = current_target
+            paired_messages.append(message)
+            current_target = paired_messages[-1]
+        elif current_target is not None:
+            raw_text = message.get("raw_text", "")
+            if _is_different_listing_boundary(raw_text, current_target.get("raw_text", "")):
+                # Gặp ranh giới bài viết/bảng giá khác -> Đóng target ngay
+                current_target = None
+                if message.get("images") or message.get("image_errors"):
+                    unmatched = _unmatched_image_message(
+                        message.get("group_name", ""),
+                        [message],
+                    )
+                    if unmatched:
+                        unmatched_messages.append(unmatched)
+            else:
+                current_target["images"] = _dedupe_images(
+                    current_target["images"] + message["images"],
+                    max_images=MAX_IMAGES_PER_ROOM,
+                )
+                current_target["image_errors"] = list(dict.fromkeys(
+                    current_target["image_errors"] + message["image_errors"]
+                ))
+        elif message.get("images") or message.get("image_errors"):
+            # Ảnh không có target hiện tại -> thử ghép vào bài phòng ngay trước đó
+            # (trường hợp ảnh gửi xen kẽ giữa 2 bài đăng, thuộc bài trước)
+            if (
+                previous_target is not None
+                and not _is_different_listing_boundary(
+                    message.get("raw_text", ""),
+                    previous_target.get("raw_text", ""),
+                )
+            ):
+                previous_target["images"] = _dedupe_images(
+                    previous_target["images"] + message["images"],
+                    max_images=MAX_IMAGES_PER_ROOM,
+                )
+                previous_target["image_errors"] = list(dict.fromkeys(
+                    previous_target["image_errors"] + message["image_errors"]
+                ))
+            else:
+                unmatched = _unmatched_image_message(
+                    message.get("group_name", ""),
+                    [message],
+                )
+                if unmatched:
+                    unmatched_messages.append(unmatched)
+    for m in paired_messages:
+        if not m.get("images") and not m.get("image_errors"):
+            _log_image_issue("WARN", "Missing images for text candidate", m.get("raw_text", ""), 0)
+    return paired_messages, unmatched_messages
+
+
+def _is_group_in_set(group_name: str, group_set: set) -> bool:
+    norm = _normalize_group_label(group_name)
+    for target in group_set:
+        norm_target = _normalize_group_label(target)
+        if norm == norm_target or norm_target in norm or norm in norm_target:
+            return True
+    return False
+
+
+def _prepare_group_messages(
+    group_name: str,
+    messages: List[Dict[str, Any]],
+) -> tuple:
+    if _is_group_in_set(group_name, PRECEDING_IMAGE_GROUPS):
+        return _attach_preceding_images(messages)
+    # Mọi nhóm khác mặc định dùng _attach_following_images (có hỗ trợ ghép cả trước lẫn sau)
+    return _attach_following_images(messages)
+
+
+def _has_multiple_listing_addresses(raw_text: str) -> bool:
+    addresses = {
+        " ".join(match.split()).casefold()
+        for match in re.findall(
+            r"(?im)^\s*.*?địa\s*chỉ\s*:\s*(.+?)\s*$",
+            str(raw_text or "").replace("\xa0", " "),
+        )
+    }
+    return len(addresses) > 1
+
+
+def _separate_ambiguous_listing_images(
+    group_name: str,
+    messages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    unmatched_messages = []
+    for message in messages:
+        if not _has_multiple_listing_addresses(message.get("raw_text", "")):
+            continue
+        unmatched = _unmatched_image_message(group_name, [message])
+        if unmatched:
+            unmatched_messages.append(unmatched)
+        message["images"] = []
+        message["image_errors"] = []
+    return unmatched_messages
+
+
+def _pair_page_images_with_messages(
+    group_name: str,
+    page_images: List[Dict[str, Any]],
+    bubble_records: List[Dict[str, Any]],
+    room_messages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    norm_group = _normalize_group_label(group_name)
+    max_bubble_gap = 2
+    for gap_group, gap in PAGE_IMAGE_ADJACENCY_GAPS.items():
+        norm_gap = _normalize_group_label(gap_group)
+        if norm_gap == norm_group or norm_gap in norm_group or norm_group in norm_gap:
+            max_bubble_gap = gap
+            break
+    is_preceding = _is_group_in_set(group_name, PRECEDING_IMAGE_GROUPS)
+    is_following = not is_preceding
+    unmatched = []
+    room_by_index = {
+        message.get("_bubble_index"): message
+        for message in room_messages
+        if message.get("_bubble_index") is not None
+    }
+    assigned_image_keys = set()
+    for message in room_messages:
+        for existing_img in message.get("images", []):
+            key = _image_content_hash(existing_img) or existing_img.get("path") or existing_img.get("source_url")
+            if key:
+                assigned_image_keys.add(key)
+
+    def target_for_bubble_index(bubble_index):
+        record = next(
+            (
+                candidate
+                for candidate in bubble_records
+                if candidate["bubble_index"] == bubble_index
+            ),
+            None,
+        )
+        if not record:
+            return None
+        if record.get("is_text_candidate"):
+            return room_by_index.get(bubble_index)
+        if is_following:
+            previous_room_indices = [
+                index for index in room_by_index if index < bubble_index
+            ]
+            if previous_room_indices:
+                nearest_index = max(previous_room_indices)
+                if bubble_index - nearest_index <= max_bubble_gap:
+                    target_candidate = room_by_index[nearest_index]
+                    has_boundary = False
+                    for b_rec in bubble_records:
+                        r_idx = b_rec.get("bubble_index")
+                        if r_idx is not None and nearest_index < r_idx <= bubble_index:
+                            if (
+                                (r_idx < bubble_index and b_rec.get("is_text_candidate"))
+                                or _is_different_listing_boundary(
+                                    b_rec.get("raw_text", ""),
+                                    target_candidate.get("raw_text", ""),
+                                )
+                            ):
+                                has_boundary = True
+                                break
+                    if not has_boundary:
+                        return target_candidate
+        if is_preceding:
+            next_room_indices = [
+                index for index in room_by_index if index > bubble_index
+            ]
+            if next_room_indices:
+                nearest_index = min(next_room_indices)
+                if nearest_index - bubble_index <= max_bubble_gap:
+                    target_candidate = room_by_index[nearest_index]
+                    has_boundary = False
+                    for b_rec in bubble_records:
+                        r_idx = b_rec.get("bubble_index")
+                        if r_idx is not None and bubble_index <= r_idx < nearest_index:
+                            if (
+                                (r_idx > bubble_index and b_rec.get("is_text_candidate"))
+                                or _is_different_listing_boundary(
+                                    b_rec.get("raw_text", ""),
+                                    target_candidate.get("raw_text", ""),
+                                )
+                            ):
+                                has_boundary = True
+                                break
+                    if not has_boundary:
+                        return target_candidate
+        return None
+
+    for image in page_images:
+        source_text = image.get("source_text", "")
+        normalized_source = _normalize_message_text(source_text)
+        target = None
+        source_bubble_index = image.get("source_bubble_index")
+        has_source_bubble_index = isinstance(source_bubble_index, int)
+        if has_source_bubble_index:
+            target = target_for_bubble_index(source_bubble_index)
+
+        if target is None and not has_source_bubble_index:
+            matching_records = [
+                record
+                for record in bubble_records
+                if normalized_source
+                and _normalize_message_text(record.get("raw_text"))
+                == normalized_source
+            ]
+            if len(matching_records) == 1:
+                target = target_for_bubble_index(
+                    matching_records[0]["bubble_index"]
+                )
+
+        if target is None and not has_source_bubble_index and normalized_source:
+            if not _has_multiple_listing_addresses(source_text) and not _is_chat_page_transcript(source_text):
+                matching_rooms = [
+                    message
+                    for message in room_messages
+                    if len(_normalize_message_text(message.get("raw_text"))) >= 40
+                    and _normalize_message_text(message.get("raw_text"))
+                    in normalized_source
+                ]
+                if len(matching_rooms) == 1:
+                    target = matching_rooms[0]
+
+        if target is not None:
+            # 1. Kiểm tra ranh giới bài đăng khác
+            if source_text and _is_different_listing_boundary(source_text, target.get("raw_text", "")):
+                target = None
+            elif source_text:
+                # 2. Kiểm tra source_text:
+                # Nếu source_text chỉ là timestamp, reaction hoặc sticker của Zalo (dưới 15 ký tự hữu ích sau khi chuẩn hóa)
+                # thì đó là bubble metadata/reaction/sticker của Zalo đi kèm ảnh, tin tưởng target theo bubble_index
+                norm_clean_source = re.sub(
+                    r"\b\d{1,2}:\d{2}(?::\d{2})?\b|/-[a-z]+|:[()><oODPpdSshH=~-]+|<3|\[hình ảnh\]|\[image\]",
+                    "",
+                    normalized_source,
+                    flags=re.IGNORECASE,
+                ).strip()
+                if len(norm_clean_source) >= 15:
+                    similarity = _text_similarity(
+                        normalized_source,
+                        _normalize_message_text(target.get("raw_text", "")),
+                    )
+                    if similarity < 0.8:
+                        _log_image_issue(
+                            "MISMATCH",
+                            f"Similarity {similarity:.2f} below threshold",
+                            source_text,
+                            1,
+                        )
+                        target = None
+            elif not source_text and not has_source_bubble_index:
+                target = None
+
+
+
+
+
+        image.pop("source_bubble_index", None)
+        if target is None:
+            unmatched.append(image)
+            continue
+
+        image.pop("source_text", None)
+        img_key = _image_content_hash(image) or image.get("path") or image.get("source_url")
+        if img_key and img_key in assigned_image_keys:
+            continue
+        if img_key:
+            assigned_image_keys.add(img_key)
+        target["images"] = _dedupe_images(
+            target.get("images", []) + [image],
+            max_images=MAX_IMAGES_PER_ROOM,
+        )
+
+    return unmatched
+
+
+class MessageHandlerError(RuntimeError):
+    """Raised when processing a collected message fails."""
+
+
