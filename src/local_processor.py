@@ -92,22 +92,33 @@ def is_out_of_stock_message(raw_text: str) -> bool:
         return True
 
     # 6. Dòng ngắn kết thúc bằng 'hết' hoặc 'full' (ví dụ: '67 thái thịnh full', '132 hoa bằng full p', 'ngõ 46 phạm ngọc thạch - full', '60 phú đô hết', 'miêu nha hết')
-    for line in norm.splitlines():
-        line = line.strip()
+    non_stock_lines = [line.strip() for line in norm.splitlines() if line.strip()]
+    is_detailed_listing = (
+        len(non_stock_lines) >= 5
+        and bool(re.search(r"\b\d+(?:[.,]\d+)?\s*(?:tr|trieu|m)\b", norm))
+        and bool(re.search(r"\b(?:dia\s*chi|ngo|ngach|pho|duong|quan|m2)\b", norm))
+    )
+    for line in non_stock_lines:
         # Báo hết ở cuối dòng: '60 phú đô hết', 'miêu nha hết'
         if re.search(r"\bhet\s*[!.\s❌]*$", line):
-            # Không phải 'hết tháng', 'hết năm', 'hết hạn', 'hết ngày'
-            if not re.search(r"\bhet\s+(?:thang|nam|han|ngay|t\d|\d)", line):
+            # Không phải 'hết tháng', 'hết năm', 'hết hạn', 'hết ngày', 'bao hết', 'free hết', 'đồ mới hết'
+            if (
+                not re.search(r"\bhet\s+(?:thang|nam|han|ngay|t\d|\d)", line)
+                and not re.search(r"\b(?:bao|free|mien\s+phi|du|moi|sac|dung|co|lap)\s+het\b", line)
+                and not is_detailed_listing
+            ):
                 if len(line.split()) <= 7:
                     return True
         # Báo full ở cuối dòng: '67 thái thịnh full', '132 hoa bằng full p', 'ngõ 46 phạm ngọc thạch - full', 'a373 full'
         if re.search(r"[-–:]?\s*\bfull(?:\s+(?:p|phong|can))?\s*[!.\s❌]*$", line):
             # Không phải tiện nghi/nội thất: 'nội thất: full', 'nội thất full', 'đồ: full', 'trang bị full'
-            if re.search(r"\b(?:noi\s+that|trang\s+bi|tien\s+nghi|options?|setup)\s*[:=-]?\s*full\b", line):
+            if re.search(r"\b(?:noi\s+that|trang\s+bi|tien\s+nghi|tien\s+ich|do\s+dac|do\s+dung|options?|setup)\b[^.!?\n]{0,20}\bfull\b", line):
                 continue
-            if re.search(r"\bdo\s*[:=-]\s*full\b", line):
+            if re.search(r"\bdo\s*[:=-]?\s*full\b", line):
                 continue
             if re.search(r"\b(?:tra|dong|thanh\s+toan)\s+full\b", line):
+                continue
+            if is_detailed_listing and not re.search(r"^[^-–\n]{1,40}\s*[-–:]\s*full\b", line):
                 continue
             if not re.search(r"\bfull\s+(?:do|noi\s+that|thiet\s+bi|options?|co\s+ban|nhu\s+hinh|nhu\s+anh|du)\b", line):
                 if not re.search(r"\b(?:thoang|rong|kinh|cua\s+so|view|anh\s+sang)\s+(?:\w+\s+)?full", line):
@@ -391,7 +402,17 @@ def parse_zalo_message_time(
             continue
         if re.search(r"/-[A-Za-z]+|:[()><=-]+", line_clean):
             continue
-        match_time = re.search(r"\b(\d{1,2}):(\d{2})\b", line_clean)
+        # Bỏ qua giờ nằm trong nội dung mô tả phòng (đóng cổng, giờ giấc, khung giờ, tỷ lệ...)
+        if re.search(
+            r"\b(?:cổng|cong|đóng|dong|mở|mo|giờ\s+giấc|gio\s+giac|giờ|gio|khung\s+giờ|từ|tu|đến|den|trước|truoc|sau|liên\s+hệ|lh|zalo|sáng|sang|tối|toi|đêm|dem|tỉ\s+lệ|tỷ\s+lệ)\b",
+            line_clean,
+            re.IGNORECASE,
+        ) or re.search(r"\d{1,2}:\d{2}\s*[-–~]\s*\d{1,2}:\d{2}", line_clean):
+            continue
+        # Chỉ nhận dòng timestamp đứng độc lập hoặc dòng ngắn tiêu đề/footer Zalo (<= 45 ký tự)
+        if len(line_clean) > 45 and not re.fullmatch(r".*?\b\d{1,2}:\d{2}\s*$", line_clean):
+            continue
+        match_time = re.search(r"(?:^|\s)(\d{1,2}):(\d{2})(?:\s|$)", line_clean)
         if match_time:
             h, minute = int(match_time.group(1)), int(match_time.group(2))
             if 0 <= h <= 23 and 0 <= minute <= 59:
@@ -658,6 +679,20 @@ def _extract_address(raw_text: str) -> str:
             )[0]
             if address.strip(" \t,;.-"):
                 return address.strip(" \t,;.-")
+
+    # 4. Fallback: Dòng bắt đầu bằng icon địa điểm (🏠, 🏡, 📍, 🏢, ⛳, 🏩) kèm số nhà / đường / quận
+    for line in raw_text.splitlines():
+        m_loc = re.match(r"^\s*(?:🏠|🏡|📍|🏢|⛳|🏩)\s*(.+)$", line)
+        if m_loc:
+            candidate = m_loc.group(1).strip(" \t,;.-")
+            if re.search(r"\b(?:giá|trống|dt|diện\s*tích|điện|nước|nội\s*thất|cọc|lh|liên\s*hệ)\b", candidate, re.IGNORECASE):
+                continue
+            if len(candidate) >= 6 and (
+                re.search(r"\d+", candidate)
+                or _extract_district(candidate)
+                or re.search(r"\b(?:ngõ|ngách|phố|đường|hẻm|chung\s*cư|ccmn|khu|làng|xã|phường)\b", candidate, re.IGNORECASE)
+            ):
+                return candidate
 
     return ""
 

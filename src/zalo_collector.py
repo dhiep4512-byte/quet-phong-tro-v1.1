@@ -8,7 +8,11 @@ from pathlib import Path
 from typing import List, Dict, Any, Callable, Optional
 
 from src.local_processor import (
+    is_group_invite_message,
     is_ignorable_message,
+    is_master_lease_solicitation,
+    is_out_of_stock_message,
+    is_sales_push_notice,
     is_sender_metadata_message,
     parse_zalo_message_time,
 )
@@ -67,6 +71,70 @@ class ZaloCollector:
     def __init__(self, headless: bool = False):
         self.headless = headless
         SESSION_DIR.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _wait_page_ms(page, ms: int) -> None:
+        wait_fn = getattr(page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            wait_fn(ms)
+        else:
+            time.sleep(ms / 1000.0)
+
+    @staticmethod
+    def _is_sub_album_label(text: str) -> bool:
+        """Nhận diện nhãn trục/phòng ngắn xen giữa bài đăng và chùm ảnh (ví dụ: 'Trục 01 - 3tr9', 'P202')."""
+        clean = " ".join(str(text or "").replace("\xa0", " ").split())
+        if not clean or len(clean) > 65:
+            return False
+        norm = clean.casefold()
+        if re.search(r"\b(?:hết|het|full|bảng giá|bang gia|địa chỉ|dia chi)\b", norm):
+            return False
+        return bool(
+            re.match(
+                r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+|video|clip|ảnh)\b",
+                norm,
+            )
+        )
+
+    @classmethod
+    def _is_boundary_non_candidate(cls, text: str) -> bool:
+        """Xác định một tin nhắn không phải text candidate có phải là ranh giới ngăn cách giữa các phòng hay không."""
+        clean = str(text or "").replace("\xa0", " ").strip()
+        if not clean:
+            return False
+        if (
+            is_out_of_stock_message(clean)
+            or is_group_invite_message(clean)
+            or is_master_lease_solicitation(clean)
+            or is_sales_push_notice(clean)
+        ):
+            return True
+        if _is_image_attachment_metadata(clean) or is_sender_metadata_message(clean) or cls._is_sub_album_label(clean):
+            return False
+        if is_ignorable_message(clean):
+            return False
+        # Tin nhắn văn bản thực sự (ví dụ bảng giá, hỏi đáp, thông báo, tin phòng thiếu từ khóa) -> ranh giới cứng
+        stripped = _normalize_message_text(clean)
+        return len(stripped) >= 15
+
+    @staticmethod
+    def _parse_date_label(d_txt: str, now_dt: datetime) -> Optional[datetime]:
+        if not d_txt:
+            return None
+        m_d = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", d_txt)
+        if m_d:
+            dd, mm, yy = int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3) or now_dt.year)
+            if yy < 100:
+                yy += 2000
+            try:
+                return now_dt.replace(year=yy, month=mm, day=dd, hour=23, minute=59, second=59, microsecond=0)
+            except ValueError:
+                return None
+        if re.search(r"h[ôo]m\s+qua", d_txt, re.IGNORECASE):
+            return (now_dt - timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=0)
+        if re.search(r"h[ôo]m\s+nay", d_txt, re.IGNORECASE):
+            return now_dt
+        return None
 
     @staticmethod
     def _raise_if_profile_in_use(error: Exception) -> None:
@@ -203,67 +271,57 @@ class ZaloCollector:
                         try:
                             _click_exact_group(page, group_name)
                             clicked_direct = True
-                            page.wait_for_timeout(800)
+                            self._wait_page_ms(page, 800)
                         except Exception:
                             clicked_direct = False
 
                         if not clicked_direct:
                             if search_input and search_input.is_visible():
                                 search_input.click()
-                                page.wait_for_timeout(200)
+                                self._wait_page_ms(page, 200)
                                 search_input.fill("")
                                 search_input.fill(group_name)
-                                page.wait_for_timeout(1000)
+                                self._wait_page_ms(page, 1000)
 
                                 # Chỉ mở kết quả trùng tên chính xác, tránh nhóm có tên gần giống.
                                 _click_exact_group(page, group_name)
-                                page.wait_for_timeout(1200)
+                                self._wait_page_ms(page, 1200)
                             else:
                                 _click_exact_group(page, group_name)
-                                page.wait_for_timeout(1200)
+                                self._wait_page_ms(page, 1200)
                         
-                        message_locator = page.locator(
+                        message_selector = (
                             ".message-view, .chat-item, .card--text, "
                             "div[id^='msg_'], .content-bubble, .chat-message"
                         )
+                        message_locator = page.locator(message_selector)
                         # One listing can span separate text, sticker, and photo bubbles.
                         bubble_context_limit = max(
                             1, max_messages_per_group * 3
                         )
-                        # Khi có mốc quét trước (group_since_time), cho phép cuộn sâu hơn (tối đa 40 lần)
-                        # để đảm bảo chạm tới đúng mốc thời gian cũ thay vì dừng non ở 10-12 lần.
+                        # Khi có mốc quét trước (group_since_time), cho phép cuộn sâu tới 300 lần
+                        # để không bao giờ bị dừng non trước khi chạm mốc thời gian cũ.
                         scroll_attempts = (
-                            40
+                            300
                             if group_since_time is not None
                             else min(12, max(3, (bubble_context_limit + 9) // 10))
                         )
+                        now_vn = datetime.now(VIETNAM_TIMEZONE)
+                        chat_ref_dt = None
+                        try:
+                            date_els = page.locator(".chat-date, .message-date, [class*='date-divider'], [class*='chat-date']").all()
+                            for d_el in reversed(date_els[-5:]):
+                                parsed_d = self._parse_date_label((d_el.inner_text() or "").strip(), now_vn)
+                                if parsed_d is not None:
+                                    chat_ref_dt = parsed_d
+                                    break
+                        except Exception:
+                            chat_ref_dt = None
+
                         # Kiểm tra nhanh: nếu nhóm đã có mốc quét trước (group_since_time) và không có
                         # bất kỳ tin nhắn nào mới hơn mốc đó ở đáy khung chat thì chuyển sang nhóm khác luôn.
                         if group_since_time:
                             try:
-                                chat_ref_dt = None
-                                try:
-                                    date_els = page.locator(".chat-date, .message-date, [class*='date-divider'], [class*='chat-date']").all()
-                                    for d_el in reversed(date_els[-5:]):
-                                        d_txt = (d_el.inner_text() or "").strip()
-                                        if not d_txt:
-                                            continue
-                                        m_d = re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", d_txt)
-                                        if m_d:
-                                            dd, mm, yy = int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3) or datetime.now(VIETNAM_TIMEZONE).year)
-                                            if yy < 100:
-                                                yy += 2000
-                                            chat_ref_dt = datetime.now(VIETNAM_TIMEZONE).replace(year=yy, month=mm, day=dd, hour=23, minute=59, second=59, microsecond=0)
-                                            break
-                                        if re.search(r"h[ôo]m\s+qua", d_txt, re.IGNORECASE):
-                                            chat_ref_dt = (datetime.now(VIETNAM_TIMEZONE) - timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=0)
-                                            break
-                                        if re.search(r"h[ôo]m\s+nay", d_txt, re.IGNORECASE):
-                                            chat_ref_dt = datetime.now(VIETNAM_TIMEZONE)
-                                            break
-                                except Exception:
-                                    chat_ref_dt = None
-
                                 initial_bubbles = message_locator.all()
                                 has_newer_message = False
                                 checked_timed = 0
@@ -331,9 +389,6 @@ class ZaloCollector:
                         except Exception:
                             pass
 
-                        is_preceding_grp = _is_group_in_set(
-                            group_name, PRECEDING_IMAGE_GROUPS
-                        )
                         stagnant_scrolls = 0
                         prev_bubble_count = -1
                         prev_first_txt = None
@@ -341,41 +396,147 @@ class ZaloCollector:
                         ambiguous_container_messages = []
                         bubble_records = []
                         seen_bubble_keys = set()
+                        duplicate_img_urls = set()
+                        scanned_bubble_keys_with_media = set()
                         total_seen_bubbles = 0
 
                         reached_since_time = False
+                        older_timed_streak = 0
                         # Thu thập cuốn chiếu từ đáy lên trên để tránh virtualized list gỡ tin đáy khỏi DOM
                         for _scroll_step in range(scroll_attempts + 1):
                             curr_bubbles = message_locator.all()
-                            for bubble in reversed(curr_bubbles):
+                            dom_snapshot = []
+                            try:
+                                dom_snapshot = page.evaluate(
+                                    """(sel) => {
+                                        const nodes = Array.from(document.querySelectorAll(sel));
+                                        const dividers = Array.from(
+                                            document.querySelectorAll('.chat-date, .message-date, [class*="date-divider"], [class*="chat-date"]')
+                                        ).map(d => ({
+                                            top: d.getBoundingClientRect().top,
+                                            text: (d.innerText || '').trim()
+                                        })).filter(d => d.text);
+                                        return nodes.map((el, idx) => {
+                                            // Loại trừ container .message-view nếu chứa item con bên trong
+                                            let skip = false;
+                                            if (el.classList && el.classList.contains('message-view')) {
+                                                if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message, .card--text, .content-bubble')) {
+                                                    skip = true;
+                                                }
+                                            }
+                                            if (!skip) {
+                                                const parentBubble = el.parentElement
+                                                    ? el.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message')
+                                                    : null;
+                                                if (parentBubble && nodes.includes(parentBubble)) {
+                                                    const subMsgs = parentBubble.querySelectorAll('div[id^="msg_"], .chat-message');
+                                                    if (subMsgs.length <= 1) skip = true;
+                                                }
+                                            }
+                                            let uid = el.getAttribute('data-zalo-scan-uid') || el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || '';
+                                            if (!skip && !uid) {
+                                                uid = 'zscan_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 8);
+                                                el.setAttribute('data-zalo-scan-uid', uid);
+                                            }
+                                            const rectTop = el.getBoundingClientRect().top;
+                                            let dateLabel = '';
+                                            for (let i = dividers.length - 1; i >= 0; i--) {
+                                                if (dividers[i].top <= rectTop + 4) {
+                                                    dateLabel = dividers[i].text;
+                                                    break;
+                                                }
+                                            }
+                                            let sender = '';
+                                            const senderEl = el.querySelector('.message-sender-name, .sender-name, [class*="sender-name"]');
+                                            if (senderEl && !senderEl.closest('[class*="quote"]')) {
+                                                sender = (senderEl.innerText || '').trim();
+                                            }
+                                            if (!sender && (el.classList.contains('me') || el.closest('.me'))) {
+                                                sender = '__SELF_ME__';
+                                            }
+                                            let domTime = '';
+                                            const timeEls = el.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
+                                            for (const tEl of timeEls) {
+                                                if (!tEl.closest('[class*="quote"]')) {
+                                                    domTime = (tEl.innerText || '').trim();
+                                                    if (domTime) break;
+                                                }
+                                            }
+                                            const imgSrcs = Array.from(el.querySelectorAll('img')).map(
+                                                im => im.getAttribute('src') || im.getAttribute('data-src') || ''
+                                            ).filter(Boolean);
+                                            return { skip, uid, dateLabel, sender, domTime, imgSrcs };
+                                        });
+                                    }""",
+                                    message_selector,
+                                ) or []
+                            except Exception:
+                                dom_snapshot = []
+
+                            use_dom_snapshot = len(dom_snapshot) == len(curr_bubbles) and len(dom_snapshot) > 0
+                            step_had_newer_or_undated = False
+                            step_older_count = 0
+
+                            for rev_offset, bubble in enumerate(reversed(curr_bubbles)):
+                                orig_idx = len(curr_bubbles) - 1 - rev_offset
+                                snap = dom_snapshot[orig_idx] if use_dom_snapshot else {}
+                                if snap.get("skip"):
+                                    continue
                                 if group_since_time is None and total_seen_bubbles >= bubble_context_limit:
                                     break
                                 try:
                                     pre_text = bubble.inner_text().strip()
-                                    if group_since_time is not None:
-                                        b_time = parse_zalo_message_time(pre_text, reference_dt=chat_ref_dt)
-                                        if b_time is not None and b_time < group_since_time - timedelta(minutes=1):
-                                            reached_since_time = True
-                                            break
-                                    dom_id = ""
-                                    first_img_src = ""
-                                    try:
-                                        dom_id, first_img_src = bubble.evaluate(
-                                            """(el) => {
-                                                const id = el.id || el.getAttribute('data-id') || '';
-                                                const img = el.querySelector('img');
-                                                const src = img ? (img.getAttribute('src') || '') : '';
-                                                return [id, src];
-                                            }"""
-                                        )
-                                    except Exception:
-                                        pass
+                                    bubble_ref_dt = (
+                                        self._parse_date_label(snap.get("dateLabel", ""), now_vn)
+                                        if snap.get("dateLabel")
+                                        else None
+                                    ) or chat_ref_dt
 
-                                    bubble_key = (
-                                        f"id:{dom_id}"
-                                        if dom_id
-                                        else f"txt:{pre_text[:120]}|{len(pre_text)}|{first_img_src[:80]}"
-                                    )
+                                    dom_time_str = snap.get("domTime", "")
+                                    b_time = None
+                                    if dom_time_str:
+                                        b_time = parse_zalo_message_time(dom_time_str, reference_dt=bubble_ref_dt)
+                                    if b_time is None:
+                                        b_time = parse_zalo_message_time(pre_text, reference_dt=bubble_ref_dt)
+
+                                    if group_since_time is not None:
+                                        if b_time is not None and b_time < group_since_time - timedelta(minutes=1):
+                                            step_older_count += 1
+                                            if dom_time_str or not _is_chat_page_transcript(pre_text):
+                                                older_timed_streak += 1
+                                            # Chỉ dừng toàn vòng cuộn khi gặp >= 2 bubble liên tiếp cũ hơn mốc
+                                            # hoặc có dom_time xác thực và không còn bubble mới ở bước này
+                                            if older_timed_streak >= 2:
+                                                reached_since_time = True
+                                                break
+                                            # Nếu mới gặp 1 bubble cũ hơn mốc (như old_bubble trong unit test): skip nó
+                                            continue
+                                        else:
+                                            older_timed_streak = 0
+                                            step_had_newer_or_undated = True
+
+                                    dom_id = snap.get("uid", "")
+                                    img_srcs = snap.get("imgSrcs", [])
+                                    if not dom_id and not use_dom_snapshot:
+                                        try:
+                                            dom_id, first_img_src = bubble.evaluate(
+                                                """(el) => {
+                                                    const id = el.getAttribute('data-zalo-scan-uid') || el.id || el.getAttribute('data-id') || '';
+                                                    const img = el.querySelector('img');
+                                                    const src = img ? (img.getAttribute('src') || '') : '';
+                                                    return [id, src];
+                                                }"""
+                                            )
+                                            if first_img_src:
+                                                img_srcs = [first_img_src]
+                                        except Exception:
+                                            pass
+
+                                    if dom_id:
+                                        bubble_key = f"id:{dom_id}"
+                                    else:
+                                        raw_sig = f"{pre_text}|{len(pre_text)}|{'|'.join(img_srcs)}"
+                                        bubble_key = f"h:{hashlib.sha256(raw_sig.encode('utf-8')).hexdigest()}"
                                     if bubble_key in seen_bubble_keys:
                                         continue
                                     seen_bubble_keys.add(bubble_key)
@@ -387,19 +548,6 @@ class ZaloCollector:
                                             total_seen_bubbles,
                                             max(total_seen_bubbles, len(curr_bubbles)),
                                         )
-
-                                    # Kiểm tra nhanh text hiện có trước khi cuộn/mở rộng để bỏ qua ngay tin đã quét
-                                    pre_is_text_candidate = (
-                                        len(pre_text) >= 15
-                                        and not is_ignorable_message(pre_text)
-                                        and not _is_image_attachment_metadata(pre_text)
-                                    )
-                                    if (
-                                        pre_is_text_candidate
-                                        and existing_hashes
-                                        and compute_hash(pre_text, group_name) in existing_hashes
-                                    ):
-                                        continue
 
                                     bubble.scroll_into_view_if_needed(timeout=1500)
                                     time.sleep(0.05)
@@ -422,6 +570,7 @@ class ZaloCollector:
                                         pass
 
                                     text = bubble.inner_text(timeout=3000).strip() if has_expanded else pre_text
+                                    sender_name = snap.get("sender") or "Thành viên nhóm"
 
                                     is_text_candidate = (
                                         len(text) >= 15
@@ -436,18 +585,27 @@ class ZaloCollector:
                                     )
 
                                     if is_duplicate_hash:
+                                        duplicate_img_urls.update(img_srcs)
                                         bubble_records.append(
                                             {
-                                                "bubble_index": b_idx,
+                                                "bubble_index": 0,
+                                                "bubble_key": bubble_key,
                                                 "raw_text": text,
                                                 "is_text_candidate": True,
+                                                "is_duplicate": True,
+                                                "is_boundary_only": True,
+                                                "sender": sender_name,
+                                                "msg_time": b_time,
                                             }
                                         )
                                         group_messages.append(
                                             {
                                                 "_is_boundary_only": True,
                                                 "raw_text": text,
-                                                "_bubble_index": b_idx,
+                                                "sender": sender_name,
+                                                "_msg_time": b_time,
+                                                "_bubble_index": 0,
+                                                "_bubble_key": bubble_key,
                                             }
                                         )
                                         continue
@@ -500,6 +658,8 @@ class ZaloCollector:
                                         group_name,
                                         text,
                                     )
+                                    if images or image_errors:
+                                        scanned_bubble_keys_with_media.add(bubble_key)
 
                                     if _is_chat_page_transcript(text):
                                         if images or image_errors:
@@ -514,10 +674,31 @@ class ZaloCollector:
 
                                     if is_text_candidate:
                                         norm_candidate = _normalize_message_text(text)
-                                        has_price = bool(re.search(r"\b(?:\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr|k)|giá\s*[:\-]?\s*\d)\b", norm_candidate))
-                                        has_addr = bool(re.search(r"\b(?:địa chỉ|dia chi|ngõ|ngo|ngách|ngach|phố|pho|đường|duong|quận|quan|huyện|huyen|số\s*\d|hẻm|hem|tòa|toa)\b", norm_candidate))
-                                        has_room = bool(re.search(r"\b(?:phòng trọ|phong tro|phòng|phong|studio|1n1k|2n1k|1pn|2pn|gác xép|gac xep|ccmn|căn hộ|can ho|duplex|p\d+|cho thuê|cho thue)\b", norm_candidate))
-                                        has_code = bool(re.search(r"\b(?:mã\s*[:\-]?\s*[a-z0-9]+|hh\s*[:\-]?\s*\d+|🌹)\b", norm_candidate))
+                                        has_price = bool(
+                                            re.search(
+                                                r"(?:\b\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr|m|k)(?:\s*\d{1,2})?\b|\b\d{1,3}(?:[.,]\d{3}){2,}\b|\bgiá\s*[:\-]?\s*\d)",
+                                                norm_candidate,
+                                            )
+                                        )
+                                        has_addr = bool(
+                                            re.search(
+                                                r"\b(?:địa chỉ|dia chi|đ/c|đc|ngõ|ngo|ngách|ngach|phố|pho|đường|duong|quận|quan|huyện|huyen|phường|phuong|số\s*\d|hẻm|hem|tòa|toa|kđg|chung cư|"
+                                                r"cầu giấy|đống đa|thanh xuân|hoàng mai|hai bà trưng|ba đình|hoàn kiếm|tây hồ|long biên|nam từ liêm|bắc từ liêm|hà đông|"
+                                                r"bình thạnh|gò vấp|tân bình|tân phú|phú nhuận|thủ đức|quận\s*\d+)\b",
+                                                norm_candidate,
+                                            )
+                                            or re.search(r"(?:🏠|🏡|📍|🏢|⛳|🏩)\s*[^\n]{4,}", text)
+                                        )
+                                        has_room = bool(
+                                            re.search(
+                                                r"\b(?:phòng trọ|phong tro|phòng|phong|studio|\d+n\d+k|\d+k\d+n|\d+pn|gác xép|gac xep|gác lửng|gac lung|ccmn|căn hộ|can ho|duplex|homestay|khép kín|khep kin|kk|p\.?\d+|cho thuê|cho thue|trống|\d+\s*m2)\b",
+                                                norm_candidate,
+                                            )
+                                        )
+                                        has_code = bool(
+                                            re.search(r"\b(?:mã\s*[:\-]?\s*[a-z0-9]+|hh\s*[:\-]?\s*\d+)\b", norm_candidate)
+                                            or any(em in text for em in ("🌹", "🌷", "🌺"))
+                                        )
                                         if not (
                                             (has_price and has_addr)
                                             or (has_addr and (has_room or has_code))
@@ -527,24 +708,48 @@ class ZaloCollector:
                                         ):
                                             is_text_candidate = False
 
+                                    is_boundary = (
+                                        not is_text_candidate
+                                        and not images
+                                        and not image_errors
+                                        and self._is_boundary_non_candidate(text)
+                                    )
                                     bubble_records.append(
                                         {
                                             "bubble_index": 0,
+                                            "bubble_key": bubble_key,
                                             "raw_text": text,
                                             "is_text_candidate": is_text_candidate,
+                                            "is_boundary_only": is_boundary,
+                                            "sender": sender_name,
+                                            "msg_time": b_time,
                                         }
                                     )
+                                    if is_boundary:
+                                        group_messages.append(
+                                            {
+                                                "_is_boundary_only": True,
+                                                "raw_text": text,
+                                                "sender": sender_name,
+                                                "_msg_time": b_time,
+                                                "_bubble_index": 0,
+                                                "_bubble_key": bubble_key,
+                                            }
+                                        )
+                                        continue
                                     if not is_text_candidate and not images and not image_errors:
                                         continue
 
                                     message = {
                                         "group_name": group_name,
-                                        "sender": "Thành viên nhóm",
+                                        "sender": sender_name,
                                         "raw_text": text,
                                         "images": images,
                                         "image_errors": image_errors,
                                         "_is_text_candidate": is_text_candidate,
+                                        "_msg_time": b_time,
                                         "_bubble_index": 0,
+                                        "_bubble_key": bubble_key,
                                     }
                                     group_messages.append(message)
                                 except Exception:
@@ -556,22 +761,10 @@ class ZaloCollector:
                                 break
                             if group_since_time is None and total_seen_bubbles >= bubble_context_limit:
                                 break
-                            if group_since_time and curr_bubbles:
-                                oldest_time = None
-                                for b in curr_bubbles[:5]:
-                                    try:
-                                        oldest_time = parse_zalo_message_time(
-                                            b.inner_text(timeout=1500).strip(),
-                                            reference_dt=chat_ref_dt,
-                                        )
-                                        if oldest_time is not None:
-                                            break
-                                    except Exception:
-                                        pass
-                                if oldest_time and oldest_time < group_since_time - timedelta(minutes=1):
-                                    break
+                            if group_since_time and step_older_count > 0 and not step_had_newer_or_undated:
+                                break
 
-                            # Cuộn lên vừa phải (800px) để vùng DOM cũ và mới gối đầu nhau, tránh lọt khe
+                            # Cuộn lên khoảng 60% chiều cao khung chat (tối thiểu 450px) để vùng DOM gối đầu >= 40%
                             try:
                                 page.evaluate(
                                     """() => {
@@ -579,22 +772,38 @@ class ZaloCollector:
                                             '#chatViewContainer, .chat-message-list, .message-view__scroll, [data-id="div_Messages_Wrapper"], .message-view'
                                         );
                                         if (el) {
-                                            el.scrollTop -= 800;
+                                            const step = Math.max(450, Math.floor((el.clientHeight || 800) * 0.6));
+                                            el.scrollTop = Math.max(0, el.scrollTop - step);
                                         }
                                     }"""
                                 )
-                                page.mouse.wheel(0, -800)
+                                page.mouse.wheel(0, -500)
                             except Exception:
                                 pass
-                            time.sleep(0.6)
+                            time.sleep(0.7)
                             try:
                                 after_bubbles = message_locator.all()
                                 new_count = len(after_bubbles)
                                 new_first_txt = after_bubbles[0].inner_text().strip()[:80] if after_bubbles else ""
                                 if new_count == prev_bubble_count and new_first_txt == prev_first_txt:
-                                    stagnant_scrolls += 1
-                                    if stagnant_scrolls >= 3:
-                                        break
+                                    # Chờ Zalo Web tải thêm tin nhắn cũ từ server khi mạng chậm
+                                    loaded_more = False
+                                    for _ in range(4):
+                                        time.sleep(0.45)
+                                        retry_bubbles = message_locator.all()
+                                        retry_count = len(retry_bubbles)
+                                        retry_first = retry_bubbles[0].inner_text().strip()[:80] if retry_bubbles else ""
+                                        if retry_count != prev_bubble_count or retry_first != prev_first_txt:
+                                            new_count = retry_count
+                                            new_first_txt = retry_first
+                                            loaded_more = True
+                                            break
+                                    if not loaded_more:
+                                        stagnant_scrolls += 1
+                                        if stagnant_scrolls >= 4:
+                                            break
+                                    else:
+                                        stagnant_scrolls = 0
                                 else:
                                     stagnant_scrolls = 0
                                 prev_bubble_count = new_count
@@ -602,14 +811,18 @@ class ZaloCollector:
                             except Exception:
                                 pass
 
-                        # Đảo lại thứ tự từ cũ đến mới để logic ghép ảnh hoạt động chính xác
+                        # Đảo lại thứ tự từ cũ đến mới và ĐỒNG BỘ 1-1 _bubble_index với bubble_records
                         bubble_records.reverse()
+                        index_by_key = {}
                         for idx, rec in enumerate(bubble_records):
                             rec["bubble_index"] = idx
+                            if rec.get("bubble_key"):
+                                index_by_key[rec["bubble_key"]] = idx
                         group_messages.reverse()
-                        for idx, msg in enumerate(group_messages):
-                            msg["_bubble_index"] = idx
-                        selected_bubbles = bubble_records
+                        for msg in group_messages:
+                            b_key = msg.pop("_bubble_key", None)
+                            if b_key and b_key in index_by_key:
+                                msg["_bubble_index"] = index_by_key[b_key]
 
                         # Nếu tin cuối cùng là bài đăng,
                         # cuộn xuống đáy và chờ để Zalo Web nạp cụm ảnh HD / ảnh gửi ngay sau bài text.
@@ -632,28 +845,51 @@ class ZaloCollector:
                                 )
                                 time.sleep(1.2)
                                 latest_bubbles = message_locator.all()
-                                if len(latest_bubbles) > len(selected_bubbles):
-                                    extra_bubbles = latest_bubbles[len(selected_bubbles):]
-                                    for extra_b in extra_bubbles:
-                                        extra_b.scroll_into_view_if_needed(timeout=1000)
-                                        time.sleep(0.3)
-                                        extra_text = extra_b.inner_text().strip()
-                                        if _is_different_listing_boundary(
-                                            extra_text, group_messages[-1].get("raw_text", "")
-                                        ):
-                                            break
-                                        extra_imgs, extra_errs = self._save_message_images(
-                                            page.request,
-                                            extra_b,
-                                            group_name,
-                                            extra_text,
+                                for extra_b in reversed(latest_bubbles[-8:]):
+                                    try:
+                                        extra_dom_id, extra_img_src = extra_b.evaluate(
+                                            """(el) => {
+                                                if (el.classList && el.classList.contains('message-view')) {
+                                                    if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message')) return ['__SKIP__', ''];
+                                                }
+                                                const id = el.getAttribute('data-zalo-scan-uid') || el.id || el.getAttribute('data-id') || '';
+                                                const img = el.querySelector('img');
+                                                const src = img ? (img.getAttribute('src') || '') : '';
+                                                return [id, src];
+                                            }"""
                                         )
-                                        if extra_imgs or extra_errs:
-                                            group_messages[-1]["images"] = _dedupe_images(
-                                                group_messages[-1].get("images", []) + extra_imgs,
-                                                max_images=MAX_IMAGES_PER_ROOM,
-                                            )
-                                            group_messages[-1]["image_errors"].extend(extra_errs)
+                                    except Exception:
+                                        extra_dom_id, extra_img_src = "", ""
+                                    if extra_dom_id == "__SKIP__":
+                                        continue
+                                    extra_text = extra_b.inner_text().strip()
+                                    extra_key = (
+                                        f"id:{extra_dom_id}"
+                                        if extra_dom_id
+                                        else f"h:{hashlib.sha256(f'{extra_text}|{len(extra_text)}|{extra_img_src}'.encode('utf-8')).hexdigest()}"
+                                    )
+                                    if extra_key in seen_bubble_keys:
+                                        continue
+                                    if _is_different_listing_boundary(
+                                        extra_text, group_messages[-1].get("raw_text", "")
+                                    ):
+                                        break
+                                    extra_b.scroll_into_view_if_needed(timeout=1000)
+                                    time.sleep(0.3)
+                                    extra_imgs, extra_errs = self._save_message_images(
+                                        page.request,
+                                        extra_b,
+                                        group_name,
+                                        extra_text,
+                                    )
+                                    if extra_imgs or extra_errs:
+                                        seen_bubble_keys.add(extra_key)
+                                        scanned_bubble_keys_with_media.add(extra_key)
+                                        group_messages[-1]["images"] = _dedupe_images(
+                                            group_messages[-1].get("images", []) + extra_imgs,
+                                            max_images=MAX_IMAGES_PER_ROOM,
+                                        )
+                                        group_messages[-1]["image_errors"].extend(extra_errs)
                             except Exception:
                                 pass
 
@@ -716,7 +952,7 @@ class ZaloCollector:
                             for image in message.get("images", [])
                             if isinstance(image, dict)
                             and (image.get("url") or image.get("source_url"))
-                        }
+                        } | duplicate_img_urls
                         # Chỉ quét ảnh toàn trang nếu có tin bài mới cần ghép ảnh
                         if not existing_hashes or any(m.get("_is_text_candidate") for m in group_messages):
                             # Chỉ quét trong khung chat (tránh quét nhầm sidebar/avatar ngoài nhóm)
@@ -751,15 +987,27 @@ class ZaloCollector:
                             )
                         else:
                             page_images, page_image_errors = [], []
+                        duplicate_or_boundary_keys = {
+                            rec.get("bubble_key")
+                            for rec in bubble_records
+                            if rec.get("bubble_key") and (rec.get("is_duplicate") or rec.get("is_boundary_only"))
+                        }
+                        filtered_page_images = []
                         for image in page_images:
-                            source_bubble_index = image.get(
-                                "source_bubble_index"
-                            )
-                            if isinstance(source_bubble_index, int):
-                                image["source_bubble_index"] = source_bubble_index
+                            sb_key = image.get("source_bubble_key")
+                            if sb_key and (
+                                f"id:{sb_key}" in duplicate_or_boundary_keys
+                                or sb_key in duplicate_or_boundary_keys
+                                or f"id:{sb_key}" in scanned_bubble_keys_with_media
+                                or sb_key in scanned_bubble_keys_with_media
+                            ):
+                                continue
+                            if sb_key and f"id:{sb_key}" in index_by_key:
+                                image["source_bubble_key"] = f"id:{sb_key}"
+                            filtered_page_images.append(image)
                         page_images = _pair_page_images_with_messages(
                             group_name,
-                            page_images,
+                            filtered_page_images,
                             bubble_records,
                             messages_to_process,
                         )
@@ -803,6 +1051,7 @@ class ZaloCollector:
                                 on_unmatched_images(message)
                         for message in messages_to_process:
                             message.pop("_bubble_index", None)
+                            message.pop("_msg_time", None)
                             message_key = (group_name, message["raw_text"])
                             if (
                                 _retry_only is not None
@@ -829,10 +1078,11 @@ class ZaloCollector:
                         # Cập nhật thời gian quét cuối cùng cho nhóm hiện tại
                         # Chỉ cập nhật khi có timestamp thực tế từ tin nhắn, tránh đẩy mốc lên now() nếu vòng quét bị sót.
                         try:
-                            new_ts = max(
-                                (parse_zalo_message_time(m.get("raw_text", "")) for m in group_messages if parse_zalo_message_time(m.get("raw_text", ""))),
-                                default=None,
-                            )
+                            parsed_times = [
+                                m.get("_msg_time") or parse_zalo_message_time(m.get("raw_text", ""), reference_dt=chat_ref_dt)
+                                for m in group_messages
+                            ]
+                            new_ts = max((t for t in parsed_times if t is not None), default=None)
                             if new_ts is not None:
                                 set_last_scan_time(group_name=group_name, scan_time=new_ts)
                                 _safe_print(f"[Zalo] Đã lưu mốc thời gian quét nhóm {group_name}: {new_ts.strftime('%Y-%m-%d %H:%M:%S')}")

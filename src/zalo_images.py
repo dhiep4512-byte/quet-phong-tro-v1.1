@@ -36,9 +36,28 @@ def _save_message_images(
                 const messageSelector =
                     '.message-view, .chat-item, .card--text, ' +
                     'div[id^="msg_"], .content-bubble, .chat-message';
-                const messageNodes = Array.from(
+                const rawNodes = Array.from(
                     document.querySelectorAll(messageSelector)
                 );
+                const messageNodes = rawNodes.filter((node) => {
+                    if (node.classList && node.classList.contains('message-view')) {
+                        const hasChildItems = node.querySelector(
+                            '.chat-item, div[id^="msg_"], .chat-message, .card--text, .content-bubble'
+                        );
+                        if (hasChildItems) return false;
+                    }
+                    // Nếu là .chat-item chứa nhiều tin con độc lập, bỏ cha để giữ từng tin con;
+                    // ngược lại nếu là node con nằm trong 1 .chat-item đơn lẻ, bỏ node con.
+                    const parentBubble = node.parentElement
+                        ? node.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message')
+                        : null;
+                    if (parentBubble && rawNodes.includes(parentBubble)) {
+                        const siblingSubMsgs = parentBubble.querySelectorAll('div[id^="msg_"], .chat-message');
+                        if (siblingSubMsgs.length <= 1) return false;
+                    }
+                    return true;
+                });
+                const messageNodeSet = new Set(messageNodes);
                 const elements = Array.from(
                     bubble.querySelectorAll(selector)
                 );
@@ -92,26 +111,27 @@ def _save_message_images(
                         const src = (!isPlaceholder ? rawSrc : '') || dataSrc || rawSrc;
                         let sourceText = '';
                         let sourceBubbleIndex = -1;
+                        let sourceBubbleKey = '';
                         let ancestor = element.parentElement;
                         while (ancestor && ancestor !== document.body) {
-                            if (ancestor.matches(messageSelector)) {
-                            const ancestorIndex = messageNodes.indexOf(
-                                ancestor
-                            );
-                            if (
-                                sourceBubbleIndex < 0
-                                && ancestorIndex >= 0
-                            ) {
-                                sourceBubbleIndex = ancestorIndex;
-                            }
-                                const text = (ancestor.innerText || '').trim();
-                                if (text.length >= 15) {
-                                    sourceText = text;
-                                if (ancestorIndex >= 0) {
+                            if (messageNodeSet.has(ancestor)) {
+                                const ancestorIndex = messageNodes.indexOf(ancestor);
+                                if (sourceBubbleIndex < 0 && ancestorIndex >= 0) {
                                     sourceBubbleIndex = ancestorIndex;
                                 }
-                                    break;
+                                if (!sourceBubbleKey) {
+                                    sourceBubbleKey =
+                                        ancestor.getAttribute('data-zalo-scan-uid') ||
+                                        ancestor.id ||
+                                        ancestor.getAttribute('data-id') ||
+                                        ancestor.getAttribute('data-qid') ||
+                                        '';
                                 }
+                                const text = (ancestor.innerText || '').trim();
+                                if (text && !sourceText) {
+                                    sourceText = text;
+                                }
+                                break;
                             }
                             ancestor = ancestor.parentElement;
                         }
@@ -147,7 +167,8 @@ def _save_message_images(
                             height: element.naturalHeight || element.height ||
                                 rect.height || 0,
                             sourceText,
-                            sourceBubbleIndex
+                            sourceBubbleIndex,
+                            sourceBubbleKey
                         };
                     } catch (error) {
                         return { error: error.message || String(error) };
@@ -212,6 +233,9 @@ def _save_message_images(
                     image_data["source_bubble_index"] = (
                         source_bubble_index
                     )
+                source_bubble_key = image_info.get("sourceBubbleKey")
+                if source_bubble_key:
+                    image_data["source_bubble_key"] = str(source_bubble_key)
             # Đặt target_image_dir trước (cần cho cả embedded lẫn remote)
             target_image_dir = zalo_collector.IMAGE_DIR
             if is_embedded:

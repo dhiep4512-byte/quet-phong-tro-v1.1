@@ -38,7 +38,11 @@ def _log_image_issue(level: str, description: str, raw_text: str, img_count: int
         f.write(line)
 
 from src.local_processor import (
+    is_group_invite_message,
     is_ignorable_message,
+    is_master_lease_solicitation,
+    is_out_of_stock_message,
+    is_sales_push_notice,
     is_sender_metadata_message,
     parse_zalo_message_time,
 )
@@ -358,11 +362,68 @@ def _normalize_message_text(text: str) -> str:
     return " ".join(" ".join(lines).split()).casefold()
 
 
+def _is_sender_compatible(target_msg: Dict[str, Any], candidate_msg: Dict[str, Any]) -> bool:
+    """Kiểm tra hai bubble có tương thích người gửi không (nếu có thông tin người gửi rõ ràng)."""
+    s1 = _normalize_message_text(target_msg.get("sender", ""))
+    s2 = _normalize_message_text(candidate_msg.get("sender", ""))
+    generic = {"", "thành viên nhóm", "zalo", "người dùng"}
+    if s1 in generic or s2 in generic:
+        return True
+    return s1 == s2
+
+
+def _has_shared_listing_identity(msg_a: Dict[str, Any], msg_b: Dict[str, Any]) -> bool:
+    t1 = _normalize_message_text(msg_a.get("raw_text", ""))
+    t2 = _normalize_message_text(msg_b.get("raw_text", ""))
+    if not t1 or not t2:
+        return False
+    codes1 = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", t1))
+    codes2 = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", t2))
+    return bool(codes1 and codes2 and (codes1 & codes2))
+
+
+def _is_time_compatible(
+    target_msg: Dict[str, Any],
+    candidate_msg: Dict[str, Any],
+    direction: str = "following",
+    max_gap_minutes: int = 5,
+) -> bool:
+    """Kiểm tra mốc thời gian gửi giữa bài đăng và bubble ảnh có nằm trong cửa sổ hợp lệ không."""
+    t_target = target_msg.get("_msg_time")
+    t_cand = candidate_msg.get("_msg_time")
+    if not isinstance(t_target, datetime) or not isinstance(t_cand, datetime):
+        return True
+    if _has_shared_listing_identity(target_msg, candidate_msg):
+        return True
+    if direction == "following":
+        diff_seconds = (t_cand - t_target).total_seconds()
+    else:
+        diff_seconds = (t_target - t_cand).total_seconds()
+    if diff_seconds < -90:
+        return False
+    return diff_seconds <= max_gap_minutes * 60
+
+
 def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
     """Kiểm tra xem một tin nhắn có phải là ranh giới của một bài đăng / bảng giá khác
     so với bài đăng hiện đang gom ảnh hay không."""
     if not text or not current_target_text:
         return False
+
+    if (
+        is_out_of_stock_message(text)
+        or is_master_lease_solicitation(text)
+        or is_group_invite_message(text)
+        or is_sales_push_notice(text)
+    ):
+        # Ngoại trừ tin hô hào trích dẫn chính mã/địa chỉ đang gom ảnh (call-to-action cuối bài)
+        norm_text = _normalize_message_text(text)
+        norm_target = _normalize_message_text(current_target_text)
+        codes_msg = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_text))
+        codes_target = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_target))
+        if is_sales_push_notice(text) and codes_msg and codes_target and (codes_msg & codes_target):
+            return False
+        return True
 
     norm_text = _normalize_message_text(text)
     norm_target = _normalize_message_text(current_target_text)
@@ -425,28 +486,42 @@ def _attach_preceding_images(
     unmatched_messages = []
     for source_message in messages:
         if source_message.get("_is_boundary_only"):
+            if pending_messages:
+                unmatched = _unmatched_image_message(
+                    pending_messages[0].get("group_name", ""),
+                    pending_messages,
+                )
+                if unmatched:
+                    unmatched_messages.append(unmatched)
             pending_messages = []
             continue
         message = dict(source_message)
-        if not message.pop("_is_text_candidate", False):
+        if not message.get("_is_text_candidate", False):
             if message.get("images") or message.get("image_errors"):
                 pending_messages.append(message)
+            elif _is_different_listing_boundary(
+                message.get("raw_text", ""),
+                pending_messages[-1].get("raw_text", "") if pending_messages else "__listing__",
+            ):
+                if pending_messages:
+                    unmatched = _unmatched_image_message(
+                        pending_messages[0].get("group_name", ""),
+                        pending_messages,
+                    )
+                    if unmatched:
+                        unmatched_messages.append(unmatched)
+                    pending_messages = []
             continue
 
-        # Kiểm tra xem trong pending_messages có tin nào thuộc bài khác không
-        # Nếu message là text candidate nhưng không có ảnh nào và không có lỗi ảnh, ghi cảnh báo và log
-        if not message.get("images") and not message.get("image_errors"):
-            _safe_print(f"[WARN] Message '{message.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
-            _log_image_issue("WARN", "Missing images for text candidate", message.get('raw_text',''), 0)
-
-        # Nếu message là text candidate nhưng không có ảnh nào và không có lỗi ảnh, ghi cảnh báo
-        if not message.get("images") and not message.get("image_errors"):
-            _safe_print(f"[WARN] Message '{message.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
         valid_pending = []
         for pending in pending_messages:
             p_text = pending.get("raw_text", "")
-            if _is_different_listing_boundary(p_text, message.get("raw_text", "")):
-                # Tin pending này là bài khác -> gửi những pending trước đó ra unmatched
+            if (
+                _is_different_listing_boundary(p_text, message.get("raw_text", ""))
+                or not _is_sender_compatible(message, pending)
+                or not _is_time_compatible(message, pending, direction="preceding")
+            ):
+                # Tin pending này là bài/người/thời điểm khác -> gửi những pending trước đó ra unmatched
                 unmatched = _unmatched_image_message(
                     pending.get("group_name", ""),
                     valid_pending + [pending],
@@ -471,6 +546,9 @@ def _attach_preceding_images(
             for pending in valid_pending
             for error in pending.get("image_errors", [])
         ] + message.get("image_errors", [])
+        if not message.get("images") and not message.get("image_errors"):
+            _safe_print(f"[WARN] Message '{message.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
+            _log_image_issue("WARN", "Missing images for text candidate", message.get('raw_text',''), 0)
         pending_messages = []
         paired_messages.append(message)
     if pending_messages:
@@ -493,23 +571,27 @@ def _attach_following_images(
 
     for source_message in messages:
         if source_message.get("_is_boundary_only"):
-            pending_messages = []
+            current_target = None
+            previous_target = None
             continue
         message = dict(source_message)
         message["images"] = list(source_message.get("images", []))
         message["image_errors"] = list(source_message.get("image_errors", []))
-        if message.pop("_is_text_candidate", False):
-            # New: warn if this text candidate ends up without any images
-            if not message.get("images") and not message.get("image_errors"):
-                _safe_print(f"[WARN] Text candidate '{message.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
+        if message.get("_is_text_candidate", False):
             previous_target = current_target
             paired_messages.append(message)
             current_target = paired_messages[-1]
         elif current_target is not None:
             raw_text = message.get("raw_text", "")
-            if _is_different_listing_boundary(raw_text, current_target.get("raw_text", "")):
-                # Gặp ranh giới bài viết/bảng giá khác -> Đóng target ngay
+            compatible = (
+                not _is_different_listing_boundary(raw_text, current_target.get("raw_text", ""))
+                and _is_sender_compatible(current_target, message)
+                and _is_time_compatible(current_target, message, direction="following")
+            )
+            if not compatible:
+                # Gặp ranh giới bài viết/người gửi/thời điểm khác -> Đóng target ngay
                 current_target = None
+                previous_target = None
                 if message.get("images") or message.get("image_errors"):
                     unmatched = _unmatched_image_message(
                         message.get("group_name", ""),
@@ -534,6 +616,8 @@ def _attach_following_images(
                     message.get("raw_text", ""),
                     previous_target.get("raw_text", ""),
                 )
+                and _is_sender_compatible(previous_target, message)
+                and _is_time_compatible(previous_target, message, direction="following")
             ):
                 previous_target["images"] = _dedupe_images(
                     previous_target["images"] + message["images"],
@@ -551,6 +635,7 @@ def _attach_following_images(
                     unmatched_messages.append(unmatched)
     for m in paired_messages:
         if not m.get("images") and not m.get("image_errors"):
+            _safe_print(f"[WARN] Text candidate '{m.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
             _log_image_issue("WARN", "Missing images for text candidate", m.get("raw_text", ""), 0)
     return paired_messages, unmatched_messages
 
@@ -629,6 +714,12 @@ def _pair_page_images_with_messages(
             if key:
                 assigned_image_keys.add(key)
 
+    record_by_key = {
+        rec.get("bubble_key"): rec.get("bubble_index")
+        for rec in bubble_records
+        if rec.get("bubble_key") and rec.get("bubble_index") is not None
+    }
+
     def target_for_bubble_index(bubble_index):
         record = next(
             (
@@ -640,6 +731,8 @@ def _pair_page_images_with_messages(
         )
         if not record:
             return None
+        if record.get("is_duplicate") or record.get("is_boundary_only"):
+            return None
         if record.get("is_text_candidate"):
             return room_by_index.get(bubble_index)
         if is_following:
@@ -650,12 +743,19 @@ def _pair_page_images_with_messages(
                 nearest_index = max(previous_room_indices)
                 if bubble_index - nearest_index <= max_bubble_gap:
                     target_candidate = room_by_index[nearest_index]
+                    if (
+                        not _is_sender_compatible(target_candidate, {"sender": record.get("sender", "")})
+                        or not _is_time_compatible(target_candidate, {"_msg_time": record.get("msg_time"), "raw_text": record.get("raw_text", "")}, direction="following")
+                    ):
+                        return None
                     has_boundary = False
                     for b_rec in bubble_records:
                         r_idx = b_rec.get("bubble_index")
                         if r_idx is not None and nearest_index < r_idx <= bubble_index:
                             if (
                                 (r_idx < bubble_index and b_rec.get("is_text_candidate"))
+                                or b_rec.get("is_boundary_only")
+                                or b_rec.get("is_duplicate")
                                 or _is_different_listing_boundary(
                                     b_rec.get("raw_text", ""),
                                     target_candidate.get("raw_text", ""),
@@ -673,12 +773,19 @@ def _pair_page_images_with_messages(
                 nearest_index = min(next_room_indices)
                 if nearest_index - bubble_index <= max_bubble_gap:
                     target_candidate = room_by_index[nearest_index]
+                    if (
+                        not _is_sender_compatible(target_candidate, {"sender": record.get("sender", "")})
+                        or not _is_time_compatible(target_candidate, {"_msg_time": record.get("msg_time"), "raw_text": record.get("raw_text", "")}, direction="preceding")
+                    ):
+                        return None
                     has_boundary = False
                     for b_rec in bubble_records:
                         r_idx = b_rec.get("bubble_index")
                         if r_idx is not None and bubble_index <= r_idx < nearest_index:
                             if (
                                 (r_idx > bubble_index and b_rec.get("is_text_candidate"))
+                                or b_rec.get("is_boundary_only")
+                                or b_rec.get("is_duplicate")
                                 or _is_different_listing_boundary(
                                     b_rec.get("raw_text", ""),
                                     target_candidate.get("raw_text", ""),
@@ -694,6 +801,9 @@ def _pair_page_images_with_messages(
         source_text = image.get("source_text", "")
         normalized_source = _normalize_message_text(source_text)
         target = None
+        source_bubble_key = image.pop("source_bubble_key", None)
+        if source_bubble_key and source_bubble_key in record_by_key:
+            image["source_bubble_index"] = record_by_key[source_bubble_key]
         source_bubble_index = image.get("source_bubble_index")
         has_source_bubble_index = isinstance(source_bubble_index, int)
         if has_source_bubble_index:
@@ -753,6 +863,20 @@ def _pair_page_images_with_messages(
                         target = None
             elif not source_text and not has_source_bubble_index:
                 target = None
+        elif source_text and room_messages:
+            norm_clean_source = re.sub(
+                r"\b\d{1,2}:\d{2}(?::\d{2})?\b|/-[a-z]+|:[()><oODPpdSshH=~-]+|<3|\[hình ảnh\]|\[image\]",
+                "",
+                normalized_source,
+                flags=re.IGNORECASE,
+            ).strip()
+            if len(norm_clean_source) >= 15:
+                _log_image_issue(
+                    "MISMATCH",
+                    "No matching target found for page image",
+                    source_text,
+                    1,
+                )
 
 
 

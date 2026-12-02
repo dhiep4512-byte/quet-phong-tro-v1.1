@@ -147,7 +147,14 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
     }
 
     if not force and group_name != "Thủ công":
-        if not room_data["address"] and not room_data["price"] and not room_data["district"]:
+        details = room_data.get("listing_details") or {}
+        has_listing_signal = bool(
+            details.get("listing_code")
+            or details.get("vacant_rooms")
+            or details.get("room_type")
+            or room_data.get("area")
+        )
+        if not room_data["address"] and not room_data["price"] and not room_data["district"] and not has_listing_signal:
             if raw_id:
                 from src.database import get_connection
                 conn = get_connection()

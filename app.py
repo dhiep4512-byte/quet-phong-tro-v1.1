@@ -374,10 +374,17 @@ with tab1:
                         skip_existing=not force_rescan,
                         since_timestamp=since_time,
                     )
-                    # Cập nhật mốc thời gian ấn nút quét cho các lần sau
-                    set_last_scan_time("__global__", scan_started_at)
+                    # Chỉ cập nhật mốc thời gian ấn nút quét cho các nhóm quét không bị lỗi
+                    failed_groups = {
+                        m.get("group_name")
+                        for m in msgs
+                        if m.get("processing_error") or m.get("retry_error")
+                    }
+                    if not failed_groups:
+                        set_last_scan_time("__global__", scan_started_at)
                     for g in groups:
-                        set_last_scan_time(g, scan_started_at)
+                        if g not in failed_groups:
+                            set_last_scan_time(g, scan_started_at)
 
                     # L\u01b0u th\u1ed1ng k\u00ea l\u1ea7n qu\u00e9t
                     update_scan_session(
