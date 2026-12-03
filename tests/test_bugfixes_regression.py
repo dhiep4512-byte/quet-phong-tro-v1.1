@@ -287,6 +287,271 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertIn("105 Xuân La", room_msgs[0]["raw_text"])
         self.assertEqual([i["path"] for i in room_msgs[0]["images"]], ["mid.jpg"])
 
+    def test_page_images_ignores_unmapped_dom_source_bubble_index(self):
+        room0 = {
+            "raw_text": "Mã NH2468\nĐịa chỉ: Ngõ 10 Xuân Thủy\nGiá 4tr",
+            "images": [],
+            "_bubble_index": 0,
+        }
+        room1 = {
+            "raw_text": "Mã NH2470\nĐịa chỉ: Ngõ 20 Cầu Giấy\nGiá 5tr",
+            "images": [],
+            "_bubble_index": 1,
+        }
+        bubble_records = [
+            {"bubble_index": 0, "bubble_key": "id:m0", "raw_text": room0["raw_text"], "is_text_candidate": True},
+            {"bubble_index": 1, "bubble_key": "id:m1", "raw_text": room1["raw_text"], "is_text_candidate": True},
+        ]
+        # Giả lập ảnh từ DOM (có source_bubble_key rỗng hoặc không khớp record_by_key) nhưng mang raw DOM index 0
+        page_images = [
+            {
+                "url": "https://zalo.example/wrong_room.jpg",
+                "path": "wrong_room.jpg",
+                "source_text": "HD",
+                "source_bubble_index": 0,
+                "source_bubble_key": "",
+            },
+            {
+                "url": "https://zalo.example/unmapped_key.jpg",
+                "path": "unmapped_key.jpg",
+                "source_text": "10:25",
+                "source_bubble_index": 1,
+                "source_bubble_key": "id:dom_remounted_999",
+            },
+        ]
+
+        unmatched = _pair_page_images_with_messages(
+            "NEW HOMES 03 🏡",
+            page_images,
+            bubble_records,
+            [room0, room1],
+        )
+
+        self.assertEqual(room0["images"], [])
+        self.assertEqual(room1["images"], [])
+        self.assertEqual(
+            [img["path"] for img in unmatched],
+            ["wrong_room.jpg", "unmapped_key.jpg"],
+        )
+
+    def test_page_images_blocks_sliding_across_intermediate_sender_or_time_mismatch(self):
+        t0 = datetime(2026, 12, 3, 9, 0, tzinfo=VIETNAM_TIMEZONE)
+        room0 = {
+            "raw_text": "Mã NH2470\nĐịa chỉ: Ngõ 20 Cầu Giấy\nGiá 5tr",
+            "sender": "Sale A",
+            "_msg_time": t0,
+            "images": [],
+            "_bubble_index": 0,
+        }
+        bubble_records = [
+            {
+                "bubble_index": 0,
+                "bubble_key": "id:m0",
+                "raw_text": room0["raw_text"],
+                "sender": "Sale A",
+                "msg_time": t0,
+                "is_text_candidate": True,
+            },
+            {
+                "bubble_index": 1,
+                "bubble_key": "id:m1",
+                "raw_text": "/-heart",
+                "sender": "Sale B",
+                "msg_time": t0 + timedelta(seconds=30),
+                "is_text_candidate": False,
+            },
+            {
+                "bubble_index": 2,
+                "bubble_key": "id:m2",
+                "raw_text": "HD",
+                "sender": "Thành viên nhóm",
+                "msg_time": t0 + timedelta(seconds=35),
+                "is_text_candidate": False,
+            },
+        ]
+        page_images = [
+            {
+                "url": "https://zalo.example/sale_b_photo.jpg",
+                "path": "sale_b_photo.jpg",
+                "source_text": "HD",
+                "source_bubble_key": "id:m2",
+            }
+        ]
+
+        unmatched = _pair_page_images_with_messages(
+            "NEW HOMES 03 🏡",
+            page_images,
+            bubble_records,
+            [room0],
+        )
+
+        self.assertEqual(room0["images"], [])
+        self.assertEqual([img["path"] for img in unmatched], ["sale_b_photo.jpg"])
+
+    def test_following_images_closes_target_on_sender_marker_before_unattributed_photo(self):
+        t0 = datetime(2026, 12, 3, 9, 0, tzinfo=VIETNAM_TIMEZONE)
+        messages = [
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Sale A",
+                "raw_text": "Mã NH2469\nĐịa chỉ: Số 5 Ngõ 68 Cầu Giấy\nGiá 4tr",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+                "_msg_time": t0,
+            },
+            {
+                "_is_sender_marker": True,
+                "sender": "Sale B",
+                "raw_text": "/-strong",
+                "_msg_time": t0 + timedelta(seconds=15),
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Thành viên nhóm",
+                "raw_text": "HD",
+                "images": [{"url": "https://zalo.example/other_sale.jpg", "path": "other_sale.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+                "_msg_time": t0 + timedelta(seconds=20),
+            },
+        ]
+
+        paired, unmatched = _prepare_group_messages("NEW HOMES 03 🏡", messages)
+        self.assertEqual(len(paired), 1)
+        self.assertEqual(paired[0]["images"], [])
+        self.assertEqual(len(unmatched), 1)
+        self.assertEqual(unmatched[0]["images"][0]["path"], "other_sale.jpg")
+
+    def test_bottom_scan_does_not_attach_newer_room_images_to_last_candidate(self):
+        class FakeLoc:
+            def __init__(self, sel, items):
+                self.sel = sel
+                self.items = items
+
+            @property
+            def first(self):
+                return self
+
+            def count(self):
+                return 1 if self.sel == "#contact-search-input" else 0
+
+            def is_visible(self):
+                return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
+
+            def all(self):
+                if self.sel.startswith("exact:"):
+                    return [self]
+                if self.sel.startswith(".message-view"):
+                    return self.items
+                return []
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+            def click(self, **kwargs):
+                return None
+
+            def fill(self, *args, **kwargs):
+                return None
+
+        class MockBubble:
+            def __init__(self, text, suid):
+                self._text = text
+                self._suid = suid
+
+            def inner_text(self, **kwargs):
+                return self._text
+
+            def evaluate(self, script, *args, **kwargs):
+                if "extra_dom_id" in script or "data-zalo-scan-uid" in script:
+                    return [self._suid, self._suid, ""]
+                return []
+
+            def scroll_into_view_if_needed(self, **kwargs):
+                return None
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+        class DynamicBottomPage:
+            def __init__(self, initial_bubbles, bottom_bubbles):
+                self.initial_bubbles = initial_bubbles
+                self.bottom_bubbles = bottom_bubbles
+                self.calls = 0
+                self.keyboard = MagicMock()
+                self.request = MagicMock()
+                self.mouse = MagicMock()
+
+            def goto(self, *args, **kwargs):
+                return None
+
+            def wait_for_timeout(self, ms):
+                return None
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                if sel.startswith(".message-view"):
+                    self.calls += 1
+                    # Lần all() cuối cùng ở đáy chat trả về thêm tin mới + ảnh mới
+                    if self.calls >= 2:
+                        return FakeLoc(sel, self.bottom_bubbles)
+                    return FakeLoc(sel, self.initial_bubbles)
+                return FakeLoc(sel, [])
+
+            def get_by_text(self, text, exact=False):
+                return FakeLoc(f"exact:{text}", self.initial_bubbles)
+
+            def screenshot(self, **kwargs):
+                return None
+
+        b_room_a = MockBubble("Mã NH2469\n🏠 Địa chỉ: Ngõ 68 Cầu Giấy\n💰 Giá 4tr2", "u_a")
+        b_room_b = MockBubble("Mã NH2470\n🏠 Địa chỉ: Ngõ 100 Trần Duy Hưng\n💰 Giá 5tr5", "u_b")
+        b_photo_b = MockBubble("HD", "u_pb")
+
+        page = DynamicBottomPage([b_room_a], [b_room_a, b_room_b, b_photo_b])
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        img_b = {"url": "https://zalo.example/room_b.jpg", "path": "room_b.jpg"}
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=set()
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=None
+        ), patch.object(
+            ZaloCollector,
+            "_save_message_images",
+            side_effect=lambda req, bubble, *args, **kwargs: (
+                ([img_b], []) if bubble is b_photo_b else ([], [])
+            ),
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages(["NEW HOMES 03 🏡"])
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(len(room_msgs), 1)
+        self.assertIn("NH2469", room_msgs[0]["raw_text"])
+        # Ảnh của NH2470 tuyệt đối không được ghép nhầm vào NH2469
+        self.assertEqual(room_msgs[0]["images"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

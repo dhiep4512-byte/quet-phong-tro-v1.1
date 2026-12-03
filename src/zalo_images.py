@@ -46,13 +46,15 @@ def _save_message_images(
                         );
                         if (hasChildItems) return false;
                     }
-                    // Nếu là .chat-item chứa nhiều tin con độc lập, bỏ cha để giữ từng tin con;
-                    // ngược lại nếu là node con nằm trong 1 .chat-item đơn lẻ, bỏ node con.
+                    // Nếu container chứa nhiều tin con độc lập (>1), bỏ cha để giữ từng tin con;
+                    // ngược lại nếu là node con nằm trong 1 tin đơn lẻ, bỏ node con để tránh trùng.
+                    const childMsgs = node.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                    if (childMsgs.length > 1) return false;
                     const parentBubble = node.parentElement
-                        ? node.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message')
+                        ? node.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message, .card--text')
                         : null;
                     if (parentBubble && rawNodes.includes(parentBubble)) {
-                        const siblingSubMsgs = parentBubble.querySelectorAll('div[id^="msg_"], .chat-message');
+                        const siblingSubMsgs = parentBubble.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
                         if (siblingSubMsgs.length <= 1) return false;
                     }
                     return true;
@@ -62,14 +64,39 @@ def _save_message_images(
                     bubble.querySelectorAll(selector)
                 );
 
-                // Nếu bubble chứa cụm nhiều ảnh (album / grid > 2 ảnh), cuộn qua từng ảnh để kích hoạt lazy-load
-                if (elements.length > 2) {
+                const isPlaceholderUrl = (u) => !u || u.startsWith('data:image/svg') || u.includes('R0lGODlhAQAB');
+                const needsLazyWait = elements.some((el) => {
+                    if (el.tagName !== 'IMG') return false;
+                    const u = (el.currentSrc || el.getAttribute('src') || '').trim();
+                    const hasFallback = !!(
+                        el.getAttribute('data-src') ||
+                        el.getAttribute('data-original') ||
+                        el.getAttribute('data-lazy-src') ||
+                        el.getAttribute('data-origin-src') ||
+                        el.getAttribute('data-hd')
+                    );
+                    return !hasFallback && (isPlaceholderUrl(u) || !el.complete || el.naturalWidth === 0);
+                });
+
+                // Chỉ cuộn và chờ ngắn khi thực sự có thẻ <img> chưa nạp xong (tránh sleep vô ích trên ảnh đã nạp hoặc thẻ div)
+                if (needsLazyWait) {
                     for (const el of elements) {
-                        try {
-                            el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                        } catch (e) {}
+                        if (el.tagName === 'IMG') {
+                            try {
+                                el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                            } catch (e) {}
+                        }
                     }
-                    await new Promise((resolve) => setTimeout(resolve, 800));
+                    const deadline = Date.now() + (elements.length > 2 ? 450 : 300);
+                    while (Date.now() < deadline) {
+                        const allReady = elements.every((el) => {
+                            if (el.tagName !== 'IMG') return true;
+                            const u = (el.currentSrc || el.getAttribute('src') || '').trim();
+                            return !isPlaceholderUrl(u) && el.complete && el.naturalWidth > 0;
+                        });
+                        if (allReady) break;
+                        await new Promise((resolve) => setTimeout(resolve, 50));
+                    }
                 }
 
                 return Promise.all(elements.map(async (element) => {
@@ -88,15 +115,7 @@ def _save_message_images(
                             }
                         } catch (e) {}
                         let rawSrc = (element.currentSrc || element.getAttribute('src') || '').trim();
-                        let isPlaceholder = !rawSrc || rawSrc.startsWith('data:image/svg') || rawSrc.includes('R0lGODlhAQAB');
-                        if (isPlaceholder) {
-                            try {
-                                element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                            } catch (e) {}
-                            await new Promise((resolve) => setTimeout(resolve, 300));
-                            rawSrc = (element.currentSrc || element.getAttribute('src') || '').trim();
-                            isPlaceholder = !rawSrc || rawSrc.startsWith('data:image/svg') || rawSrc.includes('R0lGODlhAQAB');
-                        }
+                        let isPlaceholder = isPlaceholderUrl(rawSrc);
                         const dataSrc = element.getAttribute('data-src') ||
                             element.getAttribute('data-original') ||
                             element.getAttribute('data-lazy-src') ||
@@ -108,6 +127,14 @@ def _save_message_images(
                             element.getAttribute('data-download-url') ||
                             srcsetUrl ||
                             bgUrl;
+                        if (element.tagName === 'IMG' && isPlaceholder && !dataSrc) {
+                            try {
+                                element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                            } catch (e) {}
+                            await new Promise((resolve) => setTimeout(resolve, 150));
+                            rawSrc = (element.currentSrc || element.getAttribute('src') || '').trim();
+                            isPlaceholder = isPlaceholderUrl(rawSrc);
+                        }
                         const src = (!isPlaceholder ? rawSrc : '') || dataSrc || rawSrc;
                         let sourceText = '';
                         let sourceBubbleIndex = -1;
@@ -234,8 +261,9 @@ def _save_message_images(
                         source_bubble_index
                     )
                 source_bubble_key = image_info.get("sourceBubbleKey")
-                if source_bubble_key:
-                    image_data["source_bubble_key"] = str(source_bubble_key)
+                image_data["source_bubble_key"] = (
+                    str(source_bubble_key) if source_bubble_key else ""
+                )
             # Đặt target_image_dir trước (cần cho cả embedded lẫn remote)
             target_image_dir = zalo_collector.IMAGE_DIR
             if is_embedded:

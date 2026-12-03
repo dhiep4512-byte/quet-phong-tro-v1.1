@@ -203,10 +203,9 @@ class ZaloCollector:
                 
                 # Chờ Zalo vượt qua màn hình logo khởi động và vào giao diện chính
                 is_ready = False
-                for _ in range(25):
-                    time.sleep(1.5)
+                for attempt_idx in range(60):
                     self._dismiss_popups(page)
-                    
+
                     # Dấu hiệu giao diện chính đã tải xong: có ô tìm kiếm hoặc thanh menu/avatar
                     if (page.locator("#contact-search-input").count() > 0 or 
                         page.locator("input[placeholder*='Tìm kiếm']").count() > 0 or
@@ -219,6 +218,8 @@ class ZaloCollector:
                         page.locator("#chat-input").count() > 0):
                         is_ready = True
                         break
+                    if attempt_idx < 59:
+                        time.sleep(0.4)
 
                 # Chụp ảnh trạng thái để kiểm tra nếu cần
                 try:
@@ -230,7 +231,7 @@ class ZaloCollector:
                     browser.close()
                     raise RuntimeError("Chưa nhận diện phiên đăng nhập Zalo. Hãy nhấn lại nút '1. Mở Zalo Web Quét Mã QR' trước!")
 
-                time.sleep(2)
+                time.sleep(0.5)
                 self._dismiss_popups(page)
 
                 # Tìm ô tìm kiếm tin nhắn / nhóm của Zalo
@@ -269,26 +270,26 @@ class ZaloCollector:
                         # 1. Ưu tiên click trực tiếp nhóm ở sidebar nếu đang ở top danh sách chat
                         clicked_direct = False
                         try:
-                            _click_exact_group(page, group_name)
+                            _click_exact_group(page, group_name, max_attempts=2)
                             clicked_direct = True
-                            self._wait_page_ms(page, 800)
+                            self._wait_page_ms(page, 450)
                         except Exception:
                             clicked_direct = False
 
                         if not clicked_direct:
                             if search_input and search_input.is_visible():
                                 search_input.click()
-                                self._wait_page_ms(page, 200)
+                                self._wait_page_ms(page, 120)
                                 search_input.fill("")
                                 search_input.fill(group_name)
-                                self._wait_page_ms(page, 1000)
+                                self._wait_page_ms(page, 550)
 
                                 # Chỉ mở kết quả trùng tên chính xác, tránh nhóm có tên gần giống.
-                                _click_exact_group(page, group_name)
-                                self._wait_page_ms(page, 1200)
+                                _click_exact_group(page, group_name, max_attempts=5)
+                                self._wait_page_ms(page, 600)
                             else:
-                                _click_exact_group(page, group_name)
-                                self._wait_page_ms(page, 1200)
+                                _click_exact_group(page, group_name, max_attempts=5)
+                                self._wait_page_ms(page, 600)
                         
                         message_selector = (
                             ".message-view, .chat-item, .card--text, "
@@ -417,7 +418,7 @@ class ZaloCollector:
                                             text: (d.innerText || '').trim()
                                         })).filter(d => d.text);
                                         return nodes.map((el, idx) => {
-                                            // Loại trừ container .message-view nếu chứa item con bên trong
+                                            // Loại trừ container .message-view hoặc container chứa nhiều tin con độc lập (>1)
                                             let skip = false;
                                             if (el.classList && el.classList.contains('message-view')) {
                                                 if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message, .card--text, .content-bubble')) {
@@ -425,19 +426,26 @@ class ZaloCollector:
                                                 }
                                             }
                                             if (!skip) {
+                                                const childMsgs = el.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                                                if (childMsgs.length > 1) {
+                                                    skip = true;
+                                                }
+                                            }
+                                            if (!skip) {
                                                 const parentBubble = el.parentElement
-                                                    ? el.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message')
+                                                    ? el.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message, .card--text')
                                                     : null;
                                                 if (parentBubble && nodes.includes(parentBubble)) {
-                                                    const subMsgs = parentBubble.querySelectorAll('div[id^="msg_"], .chat-message');
+                                                    const subMsgs = parentBubble.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
                                                     if (subMsgs.length <= 1) skip = true;
                                                 }
                                             }
-                                            let uid = el.getAttribute('data-zalo-scan-uid') || el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || '';
-                                            if (!skip && !uid) {
-                                                uid = 'zscan_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 8);
-                                                el.setAttribute('data-zalo-scan-uid', uid);
+                                            let scanUid = el.getAttribute('data-zalo-scan-uid') || '';
+                                            if (!skip && !scanUid) {
+                                                scanUid = 'zscan_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 8);
+                                                el.setAttribute('data-zalo-scan-uid', scanUid);
                                             }
+                                            const uid = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || scanUid;
                                             const rectTop = el.getBoundingClientRect().top;
                                             let dateLabel = '';
                                             for (let i = dividers.length - 1; i >= 0; i--) {
@@ -451,6 +459,15 @@ class ZaloCollector:
                                             if (senderEl && !senderEl.closest('[class*="quote"]')) {
                                                 sender = (senderEl.innerText || '').trim();
                                             }
+                                            if (!sender) {
+                                                const grpEl = el.closest('.chat-group, .message-group');
+                                                if (grpEl) {
+                                                    const grpSender = grpEl.querySelector('.message-sender-name, .sender-name, [class*="sender-name"]');
+                                                    if (grpSender && !grpSender.closest('[class*="quote"]')) {
+                                                        sender = (grpSender.innerText || '').trim();
+                                                    }
+                                                }
+                                            }
                                             if (!sender && (el.classList.contains('me') || el.closest('.me'))) {
                                                 sender = '__SELF_ME__';
                                             }
@@ -462,10 +479,33 @@ class ZaloCollector:
                                                     if (domTime) break;
                                                 }
                                             }
-                                            const imgSrcs = Array.from(el.querySelectorAll('img')).map(
+                                            const rawText = skip ? '' : (el.innerText || '').trim();
+                                            let hasExpandBtn = false;
+                                            if (!skip) {
+                                                const btns = el.querySelectorAll('a, button, span, div');
+                                                for (const b of btns) {
+                                                    if (b.children.length === 0) {
+                                                        const bt = (b.innerText || '').trim();
+                                                        if (bt === 'Xem thêm' || bt === 'See more') {
+                                                            hasExpandBtn = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            const mediaEls = skip ? [] : el.querySelectorAll(
+                                                'img, [style*="background-image"], [data-src], [data-original], [data-lazy-src], [data-origin-src], [data-hd], .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture'
+                                            );
+                                            const hasMedia = mediaEls.length > 0;
+                                            const imgEls = skip ? [] : Array.from(el.querySelectorAll('img'));
+                                            const imgSrcs = imgEls.map(
                                                 im => im.getAttribute('src') || im.getAttribute('data-src') || ''
                                             ).filter(Boolean);
-                                            return { skip, uid, dateLabel, sender, domTime, imgSrcs };
+                                            const allImgsReady = imgEls.length > 0 && imgEls.every(im => {
+                                                const s = im.getAttribute('src') || '';
+                                                return s !== '' && !s.startsWith('data:image/svg') && !s.includes('R0lGODlhAQAB') && im.complete && im.naturalWidth > 0;
+                                            });
+                                            return { skip, uid, scanUid, dateLabel, sender, domTime, imgSrcs, rawText, hasExpandBtn, hasMedia, allImgsReady };
                                         });
                                     }""",
                                     message_selector,
@@ -485,7 +525,7 @@ class ZaloCollector:
                                 if group_since_time is None and total_seen_bubbles >= bubble_context_limit:
                                     break
                                 try:
-                                    pre_text = bubble.inner_text().strip()
+                                    pre_text = snap["rawText"] if (use_dom_snapshot and "rawText" in snap) else bubble.inner_text().strip()
                                     bubble_ref_dt = (
                                         self._parse_date_label(snap.get("dateLabel", ""), now_vn)
                                         if snap.get("dateLabel")
@@ -516,12 +556,18 @@ class ZaloCollector:
                                             step_had_newer_or_undated = True
 
                                     dom_id = snap.get("uid", "")
+                                    scan_uid = snap.get("scanUid", "")
                                     img_srcs = snap.get("imgSrcs", [])
                                     if not dom_id and not use_dom_snapshot:
                                         try:
                                             dom_id, first_img_src = bubble.evaluate(
                                                 """(el) => {
-                                                    const id = el.getAttribute('data-zalo-scan-uid') || el.id || el.getAttribute('data-id') || '';
+                                                    let suid = el.getAttribute('data-zalo-scan-uid') || '';
+                                                    if (!suid) {
+                                                        suid = 'zscan_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                                                        el.setAttribute('data-zalo-scan-uid', suid);
+                                                    }
+                                                    const id = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || suid;
                                                     const img = el.querySelector('img');
                                                     const src = img ? (img.getAttribute('src') || '') : '';
                                                     return [id, src];
@@ -549,27 +595,47 @@ class ZaloCollector:
                                             max(total_seen_bubbles, len(curr_bubbles)),
                                         )
 
-                                    bubble.scroll_into_view_if_needed(timeout=1500)
-                                    time.sleep(0.05)
+                                    need_expand_check = (not use_dom_snapshot) or bool(snap.get("hasExpandBtn"))
+                                    need_media_scan = (not use_dom_snapshot) or bool(snap.get("hasMedia"))
+
+                                    active_bubble = bubble
+                                    if (need_expand_check or need_media_scan) and use_dom_snapshot and scan_uid:
+                                        pinned = page.locator(f'[data-zalo-scan-uid="{scan_uid}"]').first
+                                        if pinned.count() == 0:
+                                            # Node đã bị virtual scroll gỡ khỏi DOM trước khi đọc ảnh -> bỏ qua thay vì đọc nhầm nth(orig_idx)
+                                            seen_bubble_keys.discard(bubble_key)
+                                            continue
+                                        active_bubble = pinned
 
                                     has_expanded = False
-                                    try:
-                                        for _expand_label in ("Xem thêm", "See more"):
-                                            _expand_btn = bubble.locator(
-                                                f"text={_expand_label}"
-                                            ).first
-                                            if (
-                                                _expand_btn.count() > 0
-                                                and _expand_btn.is_visible(timeout=200)
-                                            ):
-                                                _expand_btn.click(timeout=1000)
-                                                has_expanded = True
-                                                time.sleep(0.6)
-                                                break
-                                    except Exception:
-                                        pass
+                                    if need_expand_check or need_media_scan:
+                                        active_bubble.scroll_into_view_if_needed(timeout=1500)
 
-                                    text = bubble.inner_text(timeout=3000).strip() if has_expanded else pre_text
+                                    if need_expand_check:
+                                        try:
+                                            for _expand_label in ("Xem thêm", "See more"):
+                                                _expand_btn = active_bubble.locator(
+                                                    f"text={_expand_label}"
+                                                ).first
+                                                if (
+                                                    _expand_btn.count() > 0
+                                                    and _expand_btn.is_visible(timeout=200)
+                                                ):
+                                                    _expand_btn.click(timeout=1000)
+                                                    has_expanded = True
+                                                    time.sleep(0.35)
+                                                    break
+                                        except Exception:
+                                            pass
+
+                                    if has_expanded:
+                                        text = active_bubble.inner_text(timeout=3000).strip()
+                                    elif not use_dom_snapshot and need_media_scan:
+                                        # Trong fallback không có snapshot, đọc lại inner_text sau scroll để tránh lệch DOM
+                                        post_text = active_bubble.inner_text().strip()
+                                        text = post_text or pre_text
+                                    else:
+                                        text = pre_text
                                     sender_name = snap.get("sender") or "Thành viên nhóm"
 
                                     is_text_candidate = (
@@ -590,6 +656,7 @@ class ZaloCollector:
                                             {
                                                 "bubble_index": 0,
                                                 "bubble_key": bubble_key,
+                                                "scan_uid": scan_uid,
                                                 "raw_text": text,
                                                 "is_text_candidate": True,
                                                 "is_duplicate": True,
@@ -606,60 +673,67 @@ class ZaloCollector:
                                                 "_msg_time": b_time,
                                                 "_bubble_index": 0,
                                                 "_bubble_key": bubble_key,
+                                                "_scan_uid": scan_uid,
                                             }
                                         )
                                         continue
 
-                                    try:
-                                        img_candidates = bubble.locator("img, [style*='background-image'], [data-src], .photo-item, .chat-image")
-                                        candidate_count = img_candidates.count()
-                                        if candidate_count > 2:
+                                    if need_media_scan or has_expanded:
+                                        if not (use_dom_snapshot and snap.get("allImgsReady") and not has_expanded):
                                             try:
-                                                bubble.evaluate("""async (b) => {
-                                                    const items = b.querySelectorAll('img, [style*="background-image"], [data-src], .photo-item, .chat-image, div.picture');
-                                                    for (const el of items) {
-                                                        try {
-                                                            el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                                                        } catch (e) {}
-                                                    }
-                                                }""")
+                                                img_candidates = active_bubble.locator("img, [style*='background-image'], [data-src], .photo-item, .chat-image")
+                                                candidate_count = img_candidates.count()
+                                                if candidate_count > 2:
+                                                    try:
+                                                        active_bubble.evaluate("""async (b) => {
+                                                            const items = b.querySelectorAll('img, [style*="background-image"], [data-src], .photo-item, .chat-image, div.picture');
+                                                            for (const el of items) {
+                                                                try {
+                                                                    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                                                                } catch (e) {}
+                                                            }
+                                                        }""")
+                                                    except Exception:
+                                                        pass
+                                                    _poll_deadline = time.time() + 1.5
+                                                    while time.time() < _poll_deadline:
+                                                        try:
+                                                            _all_ready = active_bubble.evaluate("""(b) => {
+                                                                const imgs = Array.from(b.querySelectorAll('img'));
+                                                                if (imgs.length === 0) return true;
+                                                                return imgs.every(img => {
+                                                                    const src = img.getAttribute('src') || '';
+                                                                    return src !== '' && img.complete && img.naturalWidth > 0;
+                                                                });
+                                                            }""")
+                                                            if _all_ready:
+                                                                break
+                                                        except Exception:
+                                                            break
+                                                        time.sleep(0.05)
+                                                elif candidate_count > 0:
+                                                    active_bubble.wait_for_selector(
+                                                        "img[src]:not([src='']), [style*='background-image'], [data-src]",
+                                                        timeout=1200,
+                                                        state="attached",
+                                                    )
+                                                elif has_expanded:
+                                                    time.sleep(0.25)
                                             except Exception:
-                                                pass
-                                            _poll_deadline = time.time() + 2.5
-                                            while time.time() < _poll_deadline:
-                                                try:
-                                                    _all_ready = bubble.evaluate("""(b) => {
-                                                        const imgs = Array.from(b.querySelectorAll('img'));
-                                                        if (imgs.length === 0) return true;
-                                                        return imgs.every(img => {
-                                                            const src = img.getAttribute('src') || '';
-                                                            return src !== '' && img.complete && img.naturalWidth > 0;
-                                                        });
-                                                    }""")
-                                                    if _all_ready:
-                                                        break
-                                                except Exception:
-                                                    break
-                                                time.sleep(0.12)
-                                        elif candidate_count > 0:
-                                            bubble.wait_for_selector(
-                                                "img[src]:not([src='']), [style*='background-image'], [data-src]",
-                                                timeout=2000,
-                                                state="attached",
-                                            )
-                                        elif has_expanded:
-                                            time.sleep(0.5)
-                                    except Exception:
-                                        time.sleep(0.1)
+                                                time.sleep(0.05)
 
-                                    images, image_errors = self._save_message_images(
-                                        page.request,
-                                        bubble,
-                                        group_name,
-                                        text,
-                                    )
+                                        images, image_errors = self._save_message_images(
+                                            page.request,
+                                            active_bubble,
+                                            group_name,
+                                            text,
+                                        )
+                                    else:
+                                        images, image_errors = [], []
                                     if images or image_errors:
                                         scanned_bubble_keys_with_media.add(bubble_key)
+                                        if scan_uid:
+                                            scanned_bubble_keys_with_media.add(scan_uid)
 
                                     if _is_chat_page_transcript(text):
                                         if images or image_errors:
@@ -718,6 +792,7 @@ class ZaloCollector:
                                         {
                                             "bubble_index": 0,
                                             "bubble_key": bubble_key,
+                                            "scan_uid": scan_uid,
                                             "raw_text": text,
                                             "is_text_candidate": is_text_candidate,
                                             "is_boundary_only": is_boundary,
@@ -734,10 +809,23 @@ class ZaloCollector:
                                                 "_msg_time": b_time,
                                                 "_bubble_index": 0,
                                                 "_bubble_key": bubble_key,
+                                                "_scan_uid": scan_uid,
                                             }
                                         )
                                         continue
                                     if not is_text_candidate and not images and not image_errors:
+                                        if _normalize_message_text(sender_name) not in {"", "thành viên nhóm", "zalo", "người dùng"}:
+                                            group_messages.append(
+                                                {
+                                                    "_is_sender_marker": True,
+                                                    "raw_text": text,
+                                                    "sender": sender_name,
+                                                    "_msg_time": b_time,
+                                                    "_bubble_index": 0,
+                                                    "_bubble_key": bubble_key,
+                                                    "_scan_uid": scan_uid,
+                                                }
+                                            )
                                         continue
 
                                     message = {
@@ -750,6 +838,7 @@ class ZaloCollector:
                                         "_msg_time": b_time,
                                         "_bubble_index": 0,
                                         "_bubble_key": bubble_key,
+                                        "_scan_uid": scan_uid,
                                     }
                                     group_messages.append(message)
                                 except Exception:
@@ -780,7 +869,7 @@ class ZaloCollector:
                                 page.mouse.wheel(0, -500)
                             except Exception:
                                 pass
-                            time.sleep(0.7)
+                            time.sleep(0.35)
                             try:
                                 after_bubbles = message_locator.all()
                                 new_count = len(after_bubbles)
@@ -788,8 +877,8 @@ class ZaloCollector:
                                 if new_count == prev_bubble_count and new_first_txt == prev_first_txt:
                                     # Chờ Zalo Web tải thêm tin nhắn cũ từ server khi mạng chậm
                                     loaded_more = False
-                                    for _ in range(4):
-                                        time.sleep(0.45)
+                                    for _ in range(3):
+                                        time.sleep(0.25)
                                         retry_bubbles = message_locator.all()
                                         retry_count = len(retry_bubbles)
                                         retry_first = retry_bubbles[0].inner_text().strip()[:80] if retry_bubbles else ""
@@ -800,7 +889,7 @@ class ZaloCollector:
                                             break
                                     if not loaded_more:
                                         stagnant_scrolls += 1
-                                        if stagnant_scrolls >= 4:
+                                        if stagnant_scrolls >= 3:
                                             break
                                     else:
                                         stagnant_scrolls = 0
@@ -818,14 +907,19 @@ class ZaloCollector:
                             rec["bubble_index"] = idx
                             if rec.get("bubble_key"):
                                 index_by_key[rec["bubble_key"]] = idx
+                            if rec.get("scan_uid"):
+                                index_by_key[rec["scan_uid"]] = idx
                         group_messages.reverse()
                         for msg in group_messages:
                             b_key = msg.pop("_bubble_key", None)
+                            s_uid = msg.get("_scan_uid")
                             if b_key and b_key in index_by_key:
                                 msg["_bubble_index"] = index_by_key[b_key]
+                            elif s_uid and s_uid in index_by_key:
+                                msg["_bubble_index"] = index_by_key[s_uid]
 
                         # Nếu tin cuối cùng là bài đăng,
-                        # cuộn xuống đáy và chờ để Zalo Web nạp cụm ảnh HD / ảnh gửi ngay sau bài text.
+                        # cuộn xuống đáy và duyệt THUẬN CHIỀU từ ngay sau bài đăng cuối để nạp cụm ảnh HD phát sinh sau bài text.
                         is_following_grp = not _is_group_in_set(group_name, PRECEDING_IMAGE_GROUPS)
                         if (
                             is_following_grp
@@ -843,55 +937,80 @@ class ZaloCollector:
                                         }
                                     }"""
                                 )
-                                time.sleep(1.2)
+                                time.sleep(0.5)
                                 latest_bubbles = message_locator.all()
-                                for extra_b in reversed(latest_bubbles[-8:]):
+                                window_bubbles = latest_bubbles[-10:]
+                                target_msg = group_messages[-1]
+                                target_scan_uid = target_msg.get("_scan_uid") or ""
+                                target_norm_text = _normalize_message_text(target_msg.get("raw_text", ""))
+                                anchor_pos = None
+                                parsed_window = []
+                                for w_idx, extra_b in enumerate(window_bubbles):
                                     try:
-                                        extra_dom_id, extra_img_src = extra_b.evaluate(
+                                        extra_dom_id, extra_scan_uid, extra_img_src = extra_b.evaluate(
                                             """(el) => {
                                                 if (el.classList && el.classList.contains('message-view')) {
-                                                    if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message')) return ['__SKIP__', ''];
+                                                    if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message')) return ['__SKIP__', '', ''];
                                                 }
-                                                const id = el.getAttribute('data-zalo-scan-uid') || el.id || el.getAttribute('data-id') || '';
+                                                const childMsgs = el.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                                                if (childMsgs.length > 1) return ['__SKIP__', '', ''];
+                                                const suid = el.getAttribute('data-zalo-scan-uid') || '';
+                                                const id = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || suid;
                                                 const img = el.querySelector('img');
                                                 const src = img ? (img.getAttribute('src') || '') : '';
-                                                return [id, src];
+                                                return [id, suid, src];
                                             }"""
                                         )
                                     except Exception:
-                                        extra_dom_id, extra_img_src = "", ""
+                                        extra_dom_id, extra_scan_uid, extra_img_src = "", "", ""
                                     if extra_dom_id == "__SKIP__":
                                         continue
                                     extra_text = extra_b.inner_text().strip()
-                                    extra_key = (
-                                        f"id:{extra_dom_id}"
-                                        if extra_dom_id
-                                        else f"h:{hashlib.sha256(f'{extra_text}|{len(extra_text)}|{extra_img_src}'.encode('utf-8')).hexdigest()}"
-                                    )
-                                    if extra_key in seen_bubble_keys:
-                                        continue
-                                    if _is_different_listing_boundary(
-                                        extra_text, group_messages[-1].get("raw_text", "")
+                                    if (
+                                        (target_scan_uid and extra_scan_uid == target_scan_uid)
+                                        or (target_norm_text and _normalize_message_text(extra_text) == target_norm_text)
                                     ):
-                                        break
-                                    extra_b.scroll_into_view_if_needed(timeout=1000)
-                                    time.sleep(0.3)
-                                    extra_imgs, extra_errs = self._save_message_images(
-                                        page.request,
-                                        extra_b,
-                                        group_name,
-                                        extra_text,
-                                    )
-                                    if extra_imgs or extra_errs:
-                                        seen_bubble_keys.add(extra_key)
-                                        scanned_bubble_keys_with_media.add(extra_key)
-                                        group_messages[-1]["images"] = _dedupe_images(
-                                            group_messages[-1].get("images", []) + extra_imgs,
-                                            max_images=MAX_IMAGES_PER_ROOM,
+                                        anchor_pos = len(parsed_window)
+                                    parsed_window.append((extra_b, extra_dom_id, extra_scan_uid, extra_img_src, extra_text))
+
+                                if anchor_pos is not None:
+                                    for extra_b, extra_dom_id, extra_scan_uid, extra_img_src, extra_text in parsed_window[anchor_pos + 1:]:
+                                        extra_key = (
+                                            f"id:{extra_dom_id}"
+                                            if extra_dom_id
+                                            else f"h:{hashlib.sha256(f'{extra_text}|{len(extra_text)}|{extra_img_src}'.encode('utf-8')).hexdigest()}"
                                         )
-                                        group_messages[-1]["image_errors"].extend(extra_errs)
+                                        if extra_key in seen_bubble_keys:
+                                            continue
+                                        if (
+                                            self._is_boundary_non_candidate(extra_text)
+                                            or _is_different_listing_boundary(
+                                                extra_text, target_msg.get("raw_text", "")
+                                            )
+                                        ):
+                                            break
+                                        extra_b.scroll_into_view_if_needed(timeout=1000)
+                                        time.sleep(0.15)
+                                        extra_imgs, extra_errs = self._save_message_images(
+                                            page.request,
+                                            extra_b,
+                                            group_name,
+                                            extra_text,
+                                        )
+                                        if extra_imgs or extra_errs:
+                                            seen_bubble_keys.add(extra_key)
+                                            scanned_bubble_keys_with_media.add(extra_key)
+                                            if extra_scan_uid:
+                                                scanned_bubble_keys_with_media.add(extra_scan_uid)
+                                            target_msg["images"] = _dedupe_images(
+                                                target_msg.get("images", []) + extra_imgs,
+                                                max_images=MAX_IMAGES_PER_ROOM,
+                                            )
+                                            target_msg["image_errors"].extend(extra_errs)
                             except Exception:
                                 pass
+                        for msg in group_messages:
+                            msg.pop("_scan_uid", None)
 
                         messages_to_process, unmatched_image_messages = _prepare_group_messages(
                             group_name, group_messages
@@ -955,13 +1074,13 @@ class ZaloCollector:
                         } | duplicate_img_urls
                         # Chỉ quét ảnh toàn trang nếu có tin bài mới cần ghép ảnh
                         if not existing_hashes or any(m.get("_is_text_candidate") for m in group_messages):
-                            # Chỉ quét trong khung chat (tránh quét nhầm sidebar/avatar ngoài nhóm)
+                            # Chỉ quét trong khung chat (tránh quét nhầm sidebar/avatar ngoài nhóm hoặc kẹt vào 1 bubble .message-view đơn lẻ)
                             chat_scope = page.locator(
-                                "#chatViewContainer, .chat-message-list, [data-id='div_Messages_Wrapper'], .message-view"
+                                "#chatViewContainer, .chat-message-list, .message-view__scroll, [data-id='div_Messages_Wrapper']"
                             ).first
                             target_scope = chat_scope if chat_scope.count() > 0 and chat_scope.is_visible() else page.locator("body")
-                            # Chờ tối đa 1.5s để Zalo render ảnh lazy-load thay vì sleep cố định
-                            _scope_deadline = time.time() + 1.5
+                            # Chờ tối đa 0.8s để Zalo render ảnh lazy-load thay vì sleep cố định
+                            _scope_deadline = time.time() + 0.8
                             while time.time() < _scope_deadline:
                                 try:
                                     _scope_ready = target_scope.evaluate("""(el) => {
@@ -976,7 +1095,7 @@ class ZaloCollector:
                                         break
                                 except Exception:
                                     break
-                                time.sleep(0.15)
+                                time.sleep(0.05)
                             page_images, page_image_errors = self._save_message_images(
                                 page.request,
                                 target_scope,
@@ -987,11 +1106,13 @@ class ZaloCollector:
                             )
                         else:
                             page_images, page_image_errors = [], []
-                        duplicate_or_boundary_keys = {
-                            rec.get("bubble_key")
-                            for rec in bubble_records
-                            if rec.get("bubble_key") and (rec.get("is_duplicate") or rec.get("is_boundary_only"))
-                        }
+                        duplicate_or_boundary_keys = set()
+                        for rec in bubble_records:
+                            if rec.get("is_duplicate") or rec.get("is_boundary_only"):
+                                if rec.get("bubble_key"):
+                                    duplicate_or_boundary_keys.add(rec["bubble_key"])
+                                if rec.get("scan_uid"):
+                                    duplicate_or_boundary_keys.add(rec["scan_uid"])
                         filtered_page_images = []
                         for image in page_images:
                             sb_key = image.get("source_bubble_key")
@@ -1002,8 +1123,14 @@ class ZaloCollector:
                                 or sb_key in scanned_bubble_keys_with_media
                             ):
                                 continue
-                            if sb_key and f"id:{sb_key}" in index_by_key:
+                            if sb_key and sb_key in index_by_key:
+                                image["source_bubble_key"] = sb_key
+                            elif sb_key and f"id:{sb_key}" in index_by_key:
                                 image["source_bubble_key"] = f"id:{sb_key}"
+                            else:
+                                # Không khớp với bất kỳ bubble nào đã thu thập -> xóa raw DOM index để tránh gán nhầm phòng
+                                image["source_bubble_key"] = ""
+                                image.pop("source_bubble_index", None)
                             filtered_page_images.append(image)
                         page_images = _pair_page_images_with_messages(
                             group_name,
