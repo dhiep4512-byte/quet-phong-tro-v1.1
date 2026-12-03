@@ -1019,7 +1019,22 @@ class ZaloCollector:
                                 )
                                 time.sleep(0.5)
                                 latest_bubbles = message_locator.all()
-                                window_bubbles = latest_bubbles[-10:]
+                                window_bubbles = latest_bubbles[-20:]
+                                # Chờ ngắn tối đa 1.5s nếu Zalo Web chưa render kịp ảnh ở cuối đoạn chat
+                                for _ in range(3):
+                                    has_img = False
+                                    for b_check in window_bubbles[-5:]:
+                                        try:
+                                            if b_check.evaluate("(el) => !!el.querySelector('img')"):
+                                                has_img = True
+                                                break
+                                        except Exception:
+                                            pass
+                                    if has_img:
+                                        break
+                                    time.sleep(0.5)
+                                    latest_bubbles = message_locator.all()
+                                    window_bubbles = latest_bubbles[-20:]
                                 target_msg = group_messages[-1]
                                 target_scan_uid = target_msg.get("_scan_uid") or ""
                                 target_norm_text = _normalize_message_text(target_msg.get("raw_text", ""))

@@ -315,6 +315,22 @@ def _dedupe_images(
     return unique_images
 
 
+_REACTION_TOKEN_RE = re.compile(
+    r"(?:^|\s)(?:/-(?:strong|heart|ok|thanks|share|rose|like|love)|:>|:\)|:o|:-\(+|:-h|:-d|;-\)|:-\*|\d+)(?=\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _strip_reaction_tokens(text: str) -> str:
+    """Loại bỏ các ký tự thanh reaction của Zalo; trả về chuỗi rỗng nếu chỉ là reaction."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    stripped = _REACTION_TOKEN_RE.sub(" ", cleaned)
+    stripped = " ".join(stripped.split())
+    return cleaned if stripped else ""
+
+
 def _unmatched_image_message(
     group_name: str,
     source_messages: List[Dict[str, Any]],
@@ -337,9 +353,9 @@ def _unmatched_image_message(
         "group_name": group_name,
         "sender": "Thành viên nhóm",
         "raw_text": "\n".join(
-            message.get("raw_text", "").strip()
+            _strip_reaction_tokens(message.get("raw_text", ""))
             for message in source_messages
-            if message.get("raw_text", "").strip()
+            if _strip_reaction_tokens(message.get("raw_text", ""))
         ),
         "images": images,
         "image_errors": errors,
@@ -407,6 +423,7 @@ def _is_time_compatible(
 def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
     """Kiểm tra xem một tin nhắn có phải là ranh giới của một bài đăng / bảng giá khác
     so với bài đăng hiện đang gom ảnh hay không."""
+    text = _strip_reaction_tokens(text)
     if not text or not current_target_text:
         return False
 
@@ -579,12 +596,35 @@ def _attach_preceding_images(
         pending_messages = []
         paired_messages.append(message)
     if pending_messages:
-        unmatched = _unmatched_image_message(
-            pending_messages[0].get("group_name", ""),
-            pending_messages,
-        )
-        if unmatched:
-            unmatched_messages.append(unmatched)
+        if paired_messages:
+            last_target = paired_messages[-1]
+            remaining_unmatched = []
+            for pending in pending_messages:
+                if (
+                    not _is_different_listing_boundary(
+                        pending.get("raw_text", ""),
+                        last_target.get("raw_text", ""),
+                    )
+                    and _is_sender_compatible(last_target, pending)
+                    and _is_time_compatible(last_target, pending, direction="following")
+                ):
+                    last_target["images"] = _dedupe_images(
+                        last_target.get("images", []) + pending.get("images", []),
+                        max_images=MAX_IMAGES_PER_ROOM,
+                    )
+                    last_target["image_errors"] = list(dict.fromkeys(
+                        last_target.get("image_errors", []) + pending.get("image_errors", [])
+                    ))
+                else:
+                    remaining_unmatched.append(pending)
+            pending_messages = remaining_unmatched
+        if pending_messages:
+            unmatched = _unmatched_image_message(
+                pending_messages[0].get("group_name", ""),
+                pending_messages,
+            )
+            if unmatched:
+                unmatched_messages.append(unmatched)
     return paired_messages, unmatched_messages
 
 
