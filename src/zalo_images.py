@@ -87,7 +87,7 @@ def _save_message_images(
                             } catch (e) {}
                         }
                     }
-                    const deadline = Date.now() + (elements.length > 2 ? 450 : 300);
+                    const deadline = Date.now() + (elements.length > 2 ? 800 : 450);
                     while (Date.now() < deadline) {
                         const allReady = elements.every((el) => {
                             if (el.tagName !== 'IMG') return true;

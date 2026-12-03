@@ -319,19 +319,63 @@ class ZaloCollector:
                         except Exception:
                             chat_ref_dt = None
 
+                        since_cutoff = (
+                            group_since_time.replace(second=0, microsecond=0) - timedelta(minutes=2)
+                            if group_since_time is not None
+                            else None
+                        )
                         # Kiểm tra nhanh: nếu nhóm đã có mốc quét trước (group_since_time) và không có
                         # bất kỳ tin nhắn nào mới hơn mốc đó ở đáy khung chat thì chuyển sang nhóm khác luôn.
-                        if group_since_time:
+                        if since_cutoff:
                             try:
                                 initial_bubbles = message_locator.all()
                                 has_newer_message = False
                                 checked_timed = 0
                                 for b in reversed(initial_bubbles[-8:]):
                                     b_txt = b.inner_text().strip()
-                                    b_time = parse_zalo_message_time(b_txt, reference_dt=chat_ref_dt)
+                                    try:
+                                        q_info = b.evaluate(
+                                            """(el) => {
+                                                let domTime = '';
+                                                const timeEls = el.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
+                                                for (const tEl of timeEls) {
+                                                    if (!tEl.closest('[class*="quote"]')) {
+                                                        domTime = (tEl.innerText || '').trim();
+                                                        if (domTime) break;
+                                                    }
+                                                }
+                                                let nonQuoteText = '';
+                                                if (el.querySelector('[class*="quote"], .quote-banner, .quote-content')) {
+                                                    const parts = [];
+                                                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+                                                    let n;
+                                                    while ((n = walker.nextNode())) {
+                                                        const p = n.parentElement;
+                                                        if (p && p.closest('[class*="quote"], .quote-banner, .quote-content')) continue;
+                                                        const t = (n.nodeValue || '').trim();
+                                                        if (t) parts.push(t);
+                                                    }
+                                                    nonQuoteText = parts.join('\\n');
+                                                }
+                                                return { domTime, nonQuoteText };
+                                            }"""
+                                        )
+                                    except Exception:
+                                        q_info = None
+                                    if isinstance(q_info, dict):
+                                        b_time = (
+                                            parse_zalo_message_time(q_info.get("domTime", ""), reference_dt=chat_ref_dt)
+                                            if q_info.get("domTime")
+                                            else None
+                                        ) or parse_zalo_message_time(
+                                            q_info.get("nonQuoteText") or b_txt,
+                                            reference_dt=chat_ref_dt,
+                                        )
+                                    else:
+                                        b_time = parse_zalo_message_time(b_txt, reference_dt=chat_ref_dt)
                                     if b_time is not None:
                                         checked_timed += 1
-                                        if b_time >= group_since_time - timedelta(minutes=1):
+                                        if b_time >= since_cutoff:
                                             has_newer_message = True
                                             break
                                 if not has_newer_message and checked_timed >= 1 and len(initial_bubbles) > 0:
@@ -403,6 +447,8 @@ class ZaloCollector:
 
                         reached_since_time = False
                         older_timed_streak = 0
+                        running_ref_dt = chat_ref_dt
+                        last_seen_b_time = None
                         # Thu thập cuốn chiếu từ đáy lên trên để tránh virtualized list gỡ tin đáy khỏi DOM
                         for _scroll_step in range(scroll_attempts + 1):
                             curr_bubbles = message_locator.all()
@@ -480,6 +526,19 @@ class ZaloCollector:
                                                 }
                                             }
                                             const rawText = skip ? '' : (el.innerText || '').trim();
+                                            let nonQuoteText = rawText;
+                                            if (!skip && el.querySelector('[class*="quote"], .quote-banner, .quote-content')) {
+                                                const parts = [];
+                                                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+                                                let n;
+                                                while ((n = walker.nextNode())) {
+                                                    const p = n.parentElement;
+                                                    if (p && p.closest('[class*="quote"], .quote-banner, .quote-content')) continue;
+                                                    const t = (n.nodeValue || '').trim();
+                                                    if (t) parts.push(t);
+                                                }
+                                                nonQuoteText = parts.join('\n');
+                                            }
                                             let hasExpandBtn = false;
                                             if (!skip) {
                                                 const btns = el.querySelectorAll('a, button, span, div');
@@ -505,7 +564,7 @@ class ZaloCollector:
                                                 const s = im.getAttribute('src') || '';
                                                 return s !== '' && !s.startsWith('data:image/svg') && !s.includes('R0lGODlhAQAB') && im.complete && im.naturalWidth > 0;
                                             });
-                                            return { skip, uid, scanUid, dateLabel, sender, domTime, imgSrcs, rawText, hasExpandBtn, hasMedia, allImgsReady };
+                                            return { skip, uid, scanUid, dateLabel, sender, domTime, imgSrcs, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady };
                                         });
                                     }""",
                                     message_selector,
@@ -514,7 +573,7 @@ class ZaloCollector:
                                 dom_snapshot = []
 
                             use_dom_snapshot = len(dom_snapshot) == len(curr_bubbles) and len(dom_snapshot) > 0
-                            step_had_newer_or_undated = False
+                            step_had_newer = False
                             step_older_count = 0
 
                             for rev_offset, bubble in enumerate(reversed(curr_bubbles)):
@@ -526,34 +585,55 @@ class ZaloCollector:
                                     break
                                 try:
                                     pre_text = snap["rawText"] if (use_dom_snapshot and "rawText" in snap) else bubble.inner_text().strip()
-                                    bubble_ref_dt = (
+                                    time_fallback_text = snap.get("nonQuoteText") or pre_text
+                                    parsed_label_dt = (
                                         self._parse_date_label(snap.get("dateLabel", ""), now_vn)
                                         if snap.get("dateLabel")
                                         else None
-                                    ) or chat_ref_dt
+                                    )
+                                    if parsed_label_dt is not None:
+                                        running_ref_dt = parsed_label_dt
+                                    bubble_ref_dt = parsed_label_dt or running_ref_dt
 
                                     dom_time_str = snap.get("domTime", "")
                                     b_time = None
                                     if dom_time_str:
                                         b_time = parse_zalo_message_time(dom_time_str, reference_dt=bubble_ref_dt)
                                     if b_time is None:
-                                        b_time = parse_zalo_message_time(pre_text, reference_dt=bubble_ref_dt)
+                                        b_time = parse_zalo_message_time(time_fallback_text, reference_dt=bubble_ref_dt)
 
-                                    if group_since_time is not None:
-                                        if b_time is not None and b_time < group_since_time - timedelta(minutes=1):
+                                    is_reliable_time = bool(dom_time_str or not _is_chat_page_transcript(time_fallback_text))
+                                    if (
+                                        b_time is not None
+                                        and parsed_label_dt is None
+                                        and last_seen_b_time is not None
+                                        and is_reliable_time
+                                        and b_time > last_seen_b_time + timedelta(hours=2)
+                                    ):
+                                        b_time = b_time - timedelta(days=1)
+                                        running_ref_dt = b_time.replace(hour=0, minute=0, second=0, microsecond=0)
+
+                                    if b_time is not None and is_reliable_time:
+                                        if last_seen_b_time is None or b_time <= last_seen_b_time + timedelta(hours=2):
+                                            last_seen_b_time = b_time
+                                            if parsed_label_dt is None:
+                                                running_ref_dt = b_time.replace(hour=0, minute=0, second=0, microsecond=0)
+
+                                    if since_cutoff is not None:
+                                        if b_time is not None and b_time < since_cutoff:
                                             step_older_count += 1
-                                            if dom_time_str or not _is_chat_page_transcript(pre_text):
+                                            if is_reliable_time:
                                                 older_timed_streak += 1
                                             # Chỉ dừng toàn vòng cuộn khi gặp >= 2 bubble liên tiếp cũ hơn mốc
-                                            # hoặc có dom_time xác thực và không còn bubble mới ở bước này
                                             if older_timed_streak >= 2:
                                                 reached_since_time = True
                                                 break
                                             # Nếu mới gặp 1 bubble cũ hơn mốc (như old_bubble trong unit test): skip nó
                                             continue
-                                        else:
+                                        elif b_time is not None:
                                             older_timed_streak = 0
-                                            step_had_newer_or_undated = True
+                                            step_had_newer = True
+                                        # b_time is None: không reset older_timed_streak và không đánh dấu step_had_newer
 
                                     dom_id = snap.get("uid", "")
                                     scan_uid = snap.get("scanUid", "")
@@ -703,7 +783,7 @@ class ZaloCollector:
                                                                 if (imgs.length === 0) return true;
                                                                 return imgs.every(img => {
                                                                     const src = img.getAttribute('src') || '';
-                                                                    return src !== '' && img.complete && img.naturalWidth > 0;
+                                                                    return src !== '' && !src.startsWith('data:image/svg') && !src.includes('R0lGODlhAQAB') && img.complete && img.naturalWidth > 0;
                                                                 });
                                                             }""")
                                                             if _all_ready:
@@ -850,7 +930,7 @@ class ZaloCollector:
                                 break
                             if group_since_time is None and total_seen_bubbles >= bubble_context_limit:
                                 break
-                            if group_since_time and step_older_count > 0 and not step_had_newer_or_undated:
+                            if group_since_time and step_older_count > 0 and not step_had_newer:
                                 break
 
                             # Cuộn lên khoảng 60% chiều cao khung chat (tối thiểu 450px) để vùng DOM gối đầu >= 40%
@@ -980,7 +1060,7 @@ class ZaloCollector:
                                             if extra_dom_id
                                             else f"h:{hashlib.sha256(f'{extra_text}|{len(extra_text)}|{extra_img_src}'.encode('utf-8')).hexdigest()}"
                                         )
-                                        if extra_key in seen_bubble_keys:
+                                        if extra_key in scanned_bubble_keys_with_media or (extra_scan_uid and extra_scan_uid in scanned_bubble_keys_with_media):
                                             continue
                                         if (
                                             self._is_boundary_non_candidate(extra_text)
@@ -1088,7 +1168,7 @@ class ZaloCollector:
                                         if (imgs.length === 0) return true;
                                         return imgs.every(img => {
                                             const src = img.getAttribute('src') || '';
-                                            return src === '' || (img.complete && img.naturalWidth > 0);
+                                            return src !== '' && !src.startsWith('data:image/svg') && !src.includes('R0lGODlhAQAB') && img.complete && img.naturalWidth > 0;
                                         });
                                     }""")
                                     if _scope_ready:

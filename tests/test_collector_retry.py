@@ -478,6 +478,179 @@ class CollectorRetryTests(unittest.TestCase):
         self.assertEqual(len(processed), 1)
         self.assertIn("Phòng trọ mới", processed[0]["raw_text"])
 
+    def test_scan_handles_midnight_rollover_without_date_label(self):
+        from datetime import datetime
+        from src.database import VIETNAM_TIMEZONE
+
+        now_vn = datetime.now(VIETNAM_TIMEZONE)
+        yesterday_bubble = FakeBubble()
+        yesterday_bubble.inner_text = lambda: "a\nNguyễn Văn A\n23:55\nPhòng trọ hôm qua giá 3 triệu/tháng tại Cầu Giấy"
+
+        today_bubble = FakeBubble()
+        today_bubble.inner_text = lambda: "a\nNguyễn Văn B\n01:05\nPhòng trọ hôm nay giá 4 triệu/tháng tại Đống Đa"
+
+        date_divider = FakeBubble()
+        date_divider.inner_text = lambda: "Hôm nay"
+
+        page = FakePage()
+        page.bubbles = [yesterday_bubble, today_bubble]
+        orig_locator = page.locator
+        page.locator = lambda sel: (
+            FakeLocator(sel, [date_divider])
+            if "chat-date" in sel
+            else orig_locator(sel)
+        )
+        # FakeLocator.all returns self.bubbles for .message-view; also allow .chat-date
+        orig_all = FakeLocator.all
+        with patch.object(
+            FakeLocator,
+            "all",
+            lambda self_loc: self_loc.bubbles if "chat-date" in self_loc.selector else orig_all(self_loc),
+        ):
+            browser = MagicMock()
+            browser.pages = [page]
+            playwright = MagicMock()
+            playwright.chromium.launch_persistent_context.return_value = browser
+            sync_playwright = MagicMock()
+            sync_playwright.return_value.__enter__.return_value = playwright
+            playwright_module = types.ModuleType("playwright")
+            playwright_module.__path__ = []
+            sync_module = types.ModuleType("playwright.sync_api")
+            sync_module.sync_playwright = sync_playwright
+
+            since_time = now_vn.replace(hour=1, minute=2, second=0, microsecond=0)
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "playwright": playwright_module,
+                    "playwright.sync_api": sync_module,
+                },
+            ), patch("src.zalo_collector.time.sleep"), patch.object(
+                ZaloCollector,
+                "_save_message_images",
+                return_value=([], []),
+            ):
+                collector = ZaloCollector.__new__(ZaloCollector)
+                collector.headless = False
+                messages = collector.scan_group_messages(
+                    ["Nhóm 1"],
+                    since_timestamp=since_time,
+                )
+
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Phòng trọ hôm nay", messages[0]["raw_text"])
+
+    def test_scan_ignores_old_time_inside_quote_using_non_quote_text(self):
+        from datetime import datetime
+        from src.database import VIETNAM_TIMEZONE
+
+        quoted_new_bubble = FakeBubble()
+        quoted_new_bubble.inner_text = (
+            lambda: "a\nNguyễn Văn C\n08:00 17/11/2026\nTrích dẫn cũ\n10:20 18/11/2026\nPhòng trọ mới quote tin cũ giá 4 triệu/tháng tại Đống Đa"
+        )
+        quoted_new_bubble.evaluate = lambda script: {
+            "domTime": "",
+            "nonQuoteText": "Nguyễn Văn C\n10:20 18/11/2026\nPhòng trọ mới quote tin cũ giá 4 triệu/tháng tại Đống Đa",
+        }
+
+        page = FakePage()
+        page.bubbles = [quoted_new_bubble]
+        page.evaluate = lambda script, arg=None: [
+            {
+                "skip": False,
+                "uid": "q_1",
+                "scanUid": "z_q_1",
+                "dateLabel": "",
+                "sender": "Nguyễn Văn C",
+                "domTime": "",
+                "imgSrcs": [],
+                "rawText": quoted_new_bubble.inner_text(),
+                "nonQuoteText": "Nguyễn Văn C\n10:20 18/11/2026\nPhòng trọ mới quote tin cũ giá 4 triệu/tháng tại Đống Đa",
+                "hasExpandBtn": False,
+                "hasMedia": False,
+                "allImgsReady": True,
+            }
+        ] if isinstance(arg, str) else None
+
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        since_time = datetime(2026, 11, 18, 10, 0, tzinfo=VIETNAM_TIMEZONE)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "playwright": playwright_module,
+                "playwright.sync_api": sync_module,
+            },
+        ), patch("src.zalo_collector.time.sleep"), patch.object(
+            ZaloCollector,
+            "_save_message_images",
+            return_value=([], []),
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            messages = collector.scan_group_messages(
+                ["Nhóm 1"],
+                since_timestamp=since_time,
+            )
+
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Phòng trọ mới quote tin cũ", messages[0]["raw_text"])
+
+    def test_scan_keeps_boundary_message_within_two_minute_cutoff(self):
+        from datetime import datetime
+        from src.database import VIETNAM_TIMEZONE
+
+        boundary_bubble = FakeBubble()
+        boundary_bubble.inner_text = lambda: "a\nNguyễn Văn D\n10:14 18/11/2026\nPhòng trọ sát mốc giá 3.5 triệu/tháng tại Thanh Xuân"
+
+        page = FakePage()
+        page.bubbles = [boundary_bubble]
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        # Giây = 45 -> cắt giây về 10:15:00 rồi trừ 2 phút -> cutoff 10:13:00 -> giữ tin 10:14
+        since_time = datetime(2026, 11, 18, 10, 15, 45, tzinfo=VIETNAM_TIMEZONE)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "playwright": playwright_module,
+                "playwright.sync_api": sync_module,
+            },
+        ), patch("src.zalo_collector.time.sleep"), patch.object(
+            ZaloCollector,
+            "_save_message_images",
+            return_value=([], []),
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            messages = collector.scan_group_messages(
+                ["Nhóm 1"],
+                since_timestamp=since_time,
+            )
+
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Phòng trọ sát mốc", messages[0]["raw_text"])
+
 
 if __name__ == "__main__":
     unittest.main()
