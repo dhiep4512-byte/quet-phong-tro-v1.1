@@ -319,91 +319,7 @@ class ZaloCollector:
                         except Exception:
                             chat_ref_dt = None
 
-                        since_cutoff = (
-                            group_since_time.replace(second=0, microsecond=0) - timedelta(minutes=2)
-                            if group_since_time is not None
-                            else None
-                        )
-                        # Kiểm tra nhanh: nếu nhóm đã có mốc quét trước (group_since_time) và không có
-                        # bất kỳ tin nhắn nào mới hơn mốc đó ở đáy khung chat thì chuyển sang nhóm khác luôn.
-                        if since_cutoff:
-                            try:
-                                initial_bubbles = message_locator.all()
-                                has_newer_message = False
-                                checked_timed = 0
-                                for b in reversed(initial_bubbles[-8:]):
-                                    b_txt = b.inner_text().strip()
-                                    try:
-                                        q_info = b.evaluate(
-                                            """(el) => {
-                                                let domTime = '';
-                                                const timeEls = el.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
-                                                for (const tEl of timeEls) {
-                                                    if (!tEl.closest('[class*="quote"]')) {
-                                                        domTime = (tEl.innerText || '').trim();
-                                                        if (domTime) break;
-                                                    }
-                                                }
-                                                let nonQuoteText = '';
-                                                if (el.querySelector('[class*="quote"], .quote-banner, .quote-content')) {
-                                                    const parts = [];
-                                                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
-                                                    let n;
-                                                    while ((n = walker.nextNode())) {
-                                                        const p = n.parentElement;
-                                                        if (p && p.closest('[class*="quote"], .quote-banner, .quote-content')) continue;
-                                                        const t = (n.nodeValue || '').trim();
-                                                        if (t) parts.push(t);
-                                                    }
-                                                    nonQuoteText = parts.join('\\n');
-                                                }
-                                                return { domTime, nonQuoteText };
-                                            }"""
-                                        )
-                                    except Exception:
-                                        q_info = None
-                                    if isinstance(q_info, dict):
-                                        b_time = (
-                                            parse_zalo_message_time(q_info.get("domTime", ""), reference_dt=chat_ref_dt)
-                                            if q_info.get("domTime")
-                                            else None
-                                        ) or parse_zalo_message_time(
-                                            q_info.get("nonQuoteText") or b_txt,
-                                            reference_dt=chat_ref_dt,
-                                        )
-                                    else:
-                                        b_time = parse_zalo_message_time(b_txt, reference_dt=chat_ref_dt)
-                                    if b_time is not None:
-                                        checked_timed += 1
-                                        if b_time >= since_cutoff:
-                                            has_newer_message = True
-                                            break
-                                if not has_newer_message and checked_timed >= 1 and len(initial_bubbles) > 0:
-                                    _safe_print(
-                                        f"[Zalo] Nhóm '{group_name}': Không có tin nhắn nào phát sinh sau {group_since_time.strftime('%H:%M %d/%m')}, chuyển sang nhóm khác."
-                                    )
-                                    continue
-                            except Exception:
-                                pass
-                        elif existing_hashes:
-                            try:
-                                initial_bubbles = message_locator.all()
-                                consecutive_existing = 0
-                                for b in reversed(initial_bubbles[-8:]):
-                                    b_txt = b.inner_text().strip()
-                                    if len(b_txt) >= 15 and not is_ignorable_message(b_txt) and not _is_image_attachment_metadata(b_txt):
-                                        if compute_hash(b_txt, group_name) in existing_hashes:
-                                            consecutive_existing += 1
-                                            if consecutive_existing >= 3:
-                                                _safe_print(f"[Zalo] Nhóm '{group_name}': 3 tin mới nhất liên tiếp đã được quét ở lần trước, dừng cuộn.")
-                                                scroll_attempts = 0
-                                                break
-                                        else:
-                                            break
-                            except Exception:
-                                pass
-
-                        # Đảm bảo khung chat ở vị trí đáy trước khi bắt đầu thu thập cuốn chiếu từ dưới lên
+                        # Đảm bảo khung chat ở vị trí đáy trước khi kiểm tra và thu thập cuốn chiếu từ dưới lên
                         try:
                             page.evaluate(
                                 """() => {
@@ -415,9 +331,55 @@ class ZaloCollector:
                                     }
                                 }"""
                             )
-                            time.sleep(0.3)
+                            _wait_page_ms(page, 350)
                         except Exception:
                             pass
+
+                        since_cutoff = (
+                            group_since_time.replace(second=0, microsecond=0) - timedelta(minutes=2)
+                            if group_since_time is not None
+                            else None
+                        )
+                        # Kiểm tra nhanh ở đáy khung chat: chỉ dừng cuộn sớm nếu >= 3 tin mới nhất liên tiếp
+                        # đã có trong existing_hashes VÀ không có timestamp DOM mới hơn since_cutoff.
+                        if existing_hashes:
+                            try:
+                                initial_bubbles = message_locator.all()
+                                consecutive_existing = 0
+                                for b in reversed(initial_bubbles[-8:]):
+                                    b_txt = b.inner_text().strip()
+                                    if len(b_txt) >= 15 and not is_ignorable_message(b_txt) and not _is_image_attachment_metadata(b_txt):
+                                        if compute_hash(b_txt, group_name) in existing_hashes:
+                                            b_dom_time = None
+                                            if since_cutoff is not None:
+                                                try:
+                                                    dom_t_str = b.evaluate(
+                                                        """(el) => {
+                                                            const timeEls = el.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
+                                                            for (const tEl of timeEls) {
+                                                                if (!tEl.closest('[class*="quote"]')) {
+                                                                    const t = (tEl.innerText || '').trim();
+                                                                    if (t) return t;
+                                                                }
+                                                            }
+                                                            return '';
+                                                        }"""
+                                                    )
+                                                    if dom_t_str:
+                                                        b_dom_time = parse_zalo_message_time(dom_t_str, reference_dt=chat_ref_dt)
+                                                except Exception:
+                                                    b_dom_time = None
+                                            if b_dom_time is not None and b_dom_time >= since_cutoff:
+                                                break
+                                            consecutive_existing += 1
+                                            if consecutive_existing >= 3:
+                                                _safe_print(f"[Zalo] Nhóm '{group_name}': 3 tin mới nhất liên tiếp đã được quét ở lần trước, dừng cuộn.")
+                                                scroll_attempts = 0
+                                                break
+                                        else:
+                                            break
+                            except Exception:
+                                pass
 
                         # Đảm bảo chuột hover vào giữa khung chat để sự kiện cuộn (wheel) có tác dụng
                         try:
@@ -607,7 +569,7 @@ class ZaloCollector:
                                         b_time is not None
                                         and parsed_label_dt is None
                                         and last_seen_b_time is not None
-                                        and is_reliable_time
+                                        and bool(dom_time_str)
                                         and b_time > last_seen_b_time + timedelta(hours=2)
                                     ):
                                         b_time = b_time - timedelta(days=1)
@@ -622,13 +584,13 @@ class ZaloCollector:
                                     if since_cutoff is not None:
                                         if b_time is not None and b_time < since_cutoff:
                                             step_older_count += 1
-                                            if is_reliable_time:
+                                            if bool(dom_time_str):
                                                 older_timed_streak += 1
-                                            # Chỉ dừng toàn vòng cuộn khi gặp >= 2 bubble liên tiếp cũ hơn mốc
-                                            if older_timed_streak >= 2:
+                                            # Chỉ dừng toàn vòng cuộn khi gặp >= 3 bubble liên tiếp có dom_time_str cũ hơn mốc
+                                            if older_timed_streak >= 3:
                                                 reached_since_time = True
                                                 break
-                                            # Nếu mới gặp 1 bubble cũ hơn mốc (như old_bubble trong unit test): skip nó
+                                            # Nếu mới gặp < 3 bubble cũ hơn mốc: skip nó
                                             continue
                                         elif b_time is not None:
                                             older_timed_streak = 0
