@@ -13,6 +13,21 @@ from src.zalo_pairing import (
     _safe_print,
 )
 
+def _detect_image_extension(image_bytes: bytes) -> Optional[str]:
+    """Sniff image file extension from magic bytes when MIME type is generic."""
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return ".webp"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if image_bytes.startswith(b"BM"):
+        return ".bmp"
+    return None
+
+
 def _save_message_images(
     request_context,
     bubble,
@@ -356,6 +371,12 @@ def _save_message_images(
                 "image/bmp": ".bmp",
             }
             extension = extensions.get(content_type)
+            if not extension and content_type in (
+                "",
+                "application/octet-stream",
+                "binary/octet-stream",
+            ):
+                extension = _detect_image_extension(image_bytes)
             if not extension:
                 errors.append(f"Định dạng ảnh không hỗ trợ: {content_type}.")
                 if not is_embedded:

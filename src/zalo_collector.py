@@ -547,7 +547,10 @@ class ZaloCollector:
                                     break
                                 try:
                                     pre_text = snap["rawText"] if (use_dom_snapshot and "rawText" in snap) else bubble.inner_text().strip()
-                                    time_fallback_text = snap.get("nonQuoteText") or pre_text
+                                    non_quote_text = snap.get("nonQuoteText") or ""
+                                    if non_quote_text and non_quote_text != pre_text and is_out_of_stock_message(non_quote_text):
+                                        continue
+                                    time_fallback_text = non_quote_text or pre_text
                                     parsed_label_dt = (
                                         self._parse_date_label(snap.get("dateLabel", ""), now_vn)
                                         if snap.get("dateLabel")
