@@ -789,6 +789,15 @@ def _pair_page_images_with_messages(
             if key:
                 assigned_image_keys.add(key)
 
+    generic_senders = {"", "thành viên nhóm", "zalo", "người dùng"}
+    last_known_sender = ""
+    for rec in sorted(bubble_records, key=lambda x: x.get("bubble_index") or 0):
+        s_val = (rec.get("sender") or "").strip()
+        if _normalize_message_text(s_val) not in generic_senders:
+            last_known_sender = s_val
+        elif last_known_sender and not rec.get("is_text_candidate"):
+            rec["sender"] = last_known_sender
+
     record_by_key = {}
     for rec in bubble_records:
         b_idx = rec.get("bubble_index")
@@ -830,9 +839,10 @@ def _pair_page_images_with_messages(
                     for b_rec in bubble_records:
                         r_idx = b_rec.get("bubble_index")
                         if r_idx is not None and nearest_index < r_idx <= bubble_index:
+                            is_short_label = b_rec.get("is_boundary_only") and len((b_rec.get("raw_text") or "").strip()) < 25
                             if (
                                 (r_idx < bubble_index and b_rec.get("is_text_candidate"))
-                                or b_rec.get("is_boundary_only")
+                                or (b_rec.get("is_boundary_only") and not is_short_label)
                                 or b_rec.get("is_duplicate")
                                 or not _is_sender_compatible(target_candidate, {"sender": b_rec.get("sender", "")})
                                 or not _is_time_compatible(target_candidate, {"_msg_time": b_rec.get("msg_time"), "raw_text": b_rec.get("raw_text", "")}, direction="following")

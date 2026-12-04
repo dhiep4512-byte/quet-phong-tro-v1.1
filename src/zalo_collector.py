@@ -770,6 +770,38 @@ class ZaloCollector:
                                             group_name,
                                             text,
                                         )
+                                        # Nếu bubble có dấu hiệu album bị ẩn (+N) và lấy được ít ảnh, mở viewer lấy đủ ảnh
+                                        try:
+                                            has_plus_overlay = bool(re.search(r"(?:^|\s)\+\d+(?:\s|$)", text)) or active_bubble.evaluate(
+                                                """(el) => /\\+\\d+/.test(el.innerText || '')"""
+                                            )
+                                            if has_plus_overlay and len(images) < 6:
+                                                first_img = active_bubble.locator("img").first
+                                                if first_img.count() > 0:
+                                                    try:
+                                                        first_img.click(timeout=1000)
+                                                        page.wait_for_selector(".image-show__thumb, .photo-viewer, [class*='image-viewer']", timeout=1500)
+                                                        time.sleep(0.3)
+                                                        viewer_loc = page.locator(".image-show__thumb, .photo-viewer, [class*='image-viewer']").first
+                                                        if viewer_loc.count() > 0:
+                                                            v_imgs, v_errs = self._save_message_images(page.request, viewer_loc, group_name, text)
+                                                            existing_paths = {img.get("path") for img in images if img.get("path")}
+                                                            for vi in v_imgs:
+                                                                if vi.get("path") and vi.get("path") not in existing_paths:
+                                                                    images.append(vi)
+                                                                    existing_paths.add(vi.get("path"))
+                                                            image_errors.extend(v_errs)
+                                                    finally:
+                                                        try:
+                                                            page.keyboard.press("Escape")
+                                                            time.sleep(0.15)
+                                                            close_btn = page.locator("[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, [title='Đóng']").first
+                                                            if close_btn.count() > 0 and close_btn.is_visible():
+                                                                close_btn.click(timeout=500)
+                                                        except Exception:
+                                                            pass
+                                        except Exception:
+                                            pass
                                     else:
                                         images, image_errors = [], []
                                     if images or image_errors:
