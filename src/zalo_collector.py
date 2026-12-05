@@ -585,11 +585,27 @@ class ZaloCollector:
                                                 sender = '__SELF_ME__';
                                             }
                                             let domTime = '';
+                                            let isGroupTime = false;
                                             const timeEls = el.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
                                             for (const tEl of timeEls) {
                                                 if (!tEl.closest('[class*="quote"]')) {
                                                     domTime = (tEl.innerText || '').trim();
                                                     if (domTime) break;
+                                                }
+                                            }
+                                            if (!domTime) {
+                                                const grpEl = el.closest('.chat-group, .message-group');
+                                                if (grpEl) {
+                                                    const grpTimeEls = grpEl.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
+                                                    for (const tEl of grpTimeEls) {
+                                                        if (!tEl.closest('[class*="quote"]')) {
+                                                            domTime = (tEl.innerText || '').trim();
+                                                            if (domTime) {
+                                                                isGroupTime = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                             const rawText = skip ? '' : (el.innerText || '').trim();
@@ -653,7 +669,7 @@ class ZaloCollector:
                                                     }
                                                 }
                                             }
-                                            return { skip, uid, scanUid, dateLabel, nextDateLabel, sender, domTime, imgSrcs, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay };
+                                            return { skip, uid, scanUid, dateLabel, nextDateLabel, sender, domTime, isGroupTime, imgSrcs, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay };
                                         });
                                     }""",
                                     message_selector,
@@ -706,12 +722,9 @@ class ZaloCollector:
                                         and last_seen_b_time is not None
                                         and bool(dom_time_str)
                                         and b_time > last_seen_b_time + timedelta(hours=2)
-                                        and (
-                                            (last_seen_b_time.hour <= 5 and b_time.hour >= 18)
-                                            or (next_label_dt is not None and b_time.date() >= next_label_dt.date())
-                                        )
                                     ):
-                                        b_time = b_time - timedelta(days=1)
+                                        while b_time > last_seen_b_time + timedelta(hours=2):
+                                            b_time = b_time - timedelta(days=1)
                                         running_ref_dt = b_time.replace(hour=23, minute=59, second=59, microsecond=0)
 
                                     if b_time is not None and is_reliable_time:
@@ -783,6 +796,10 @@ class ZaloCollector:
                                         if b_time is not None and b_time < since_cutoff:
                                             if bool(dom_time_str):
                                                 older_timed_streak += 1
+                                                # Hard guard: nếu đã lùi quá sâu (> 12h trước since_cutoff) -> dừng ngay
+                                                if b_time < since_cutoff - timedelta(hours=12):
+                                                    reached_since_time = True
+                                                    break
                                             if bubble_key not in seen_bubble_keys and len(_normalize_message_text(pre_text)) >= 15:
                                                 seen_bubble_keys.add(bubble_key)
                                                 bubble_records.append(
@@ -814,7 +831,7 @@ class ZaloCollector:
                                                 reached_since_time = True
                                                 break
                                             continue
-                                        elif b_time is not None:
+                                        elif b_time is not None and bool(dom_time_str):
                                             older_timed_streak = 0
 
                                     if bubble_key in seen_bubble_keys:
