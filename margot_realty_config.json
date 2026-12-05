@@ -1,0 +1,89 @@
+{
+  "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+  "message_flow": {
+    "separator": "sticker",
+    "sequence": [
+      "sticker",
+      "text_listing",
+      "hd_image_album"
+    ],
+    "notes": "Mỗi bài đăng phòng được ngăn cách bằng 1 sticker, theo sau là 1 tin nhắn văn bản chi tiết và 1 album ảnh HD ngay bên dưới."
+  },
+  "text_template": {
+    "identifier_prefix": "Mã ",
+    "fields": [
+      {
+        "key": "listing_code",
+        "prefix": "Mã ",
+        "example": "Mã M24",
+        "description": "Mã nguồn / mã nhân viên"
+      },
+      {
+        "key": "commission_and_contract",
+        "prefix": "🌷 ",
+        "example": "🌷 30% HĐ 12TH",
+        "description": "Hoa hồng và thời hạn hợp đồng"
+      },
+      {
+        "key": "address",
+        "prefix": "🏠 Địa chỉ: ",
+        "example": "🏠 Địa chỉ: số 62B Đình thôn",
+        "description": "Địa chỉ chi tiết"
+      },
+      {
+        "key": "availability",
+        "prefix": "⏳ ",
+        "example": "⏳ Vào được luôn. / ⏳ 30/12 vào được.",
+        "description": "Thời gian có thể vào ở"
+      },
+      {
+        "key": "area",
+        "prefix": "— Phường - Xã / Quận - Huyện: ",
+        "example": "— Phường - Xã / Quận - Huyện: Từ Liêm / Nam Từ Liêm",
+        "description": "Phường/Xã và Quận/Huyện ngăn cách bởi dấu /"
+      },
+      {
+        "key": "price_and_room_number",
+        "prefix": "💳 Giá: ",
+        "example": "💳 Giá: 6tr (P402)",
+        "description": "Giá thuê và mã phòng trong ngoặc"
+      },
+      {
+        "key": "room_type_and_floor",
+        "prefix": "✧ Phòng: ",
+        "example": "✧ Phòng: Studio, tầng 4.",
+        "description": "Loại phòng và số tầng"
+      },
+      {
+        "key": "building_amenities",
+        "prefix": "✧ ",
+        "example": "✧ Thang máy.",
+        "description": "Tiện ích tòa nhà"
+      },
+      {
+        "key": "furniture",
+        "prefix": "✧ Nội thất: ",
+        "example": "✧ Nội thất: Full đồ, có máy chiếu.",
+        "description": "Tình trạng nội thất"
+      },
+      {
+        "key": "services",
+        "prefix": "✧ Dịch vụ: ",
+        "example": "✧ Dịch vụ: Điện 4k/số, nước 35k/khối, dịch vụ chung 200k/người (máy giặt chung, thang máy, vệ sinh, đổ rác), mạng 100k/phòng.",
+        "description": "Chi phí điện, nước, dịch vụ chung, mạng"
+      },
+      {
+        "key": "notes_header",
+        "prefix": "🛑 Lưu ý:",
+        "example": "🛑 Lưu ý:",
+        "description": "Tiêu đề mục lưu ý"
+      },
+      {
+        "key": "notes_detail",
+        "prefix": "▸ ",
+        "example": "▸ Miễn phí xe đầu, xe thứ 2 phí 100k/tháng (có nhận xe điện 150k/xe).",
+        "description": "Chi tiết lưu ý (gửi xe, xe điện...)"
+      }
+    ]
+  }
+}
