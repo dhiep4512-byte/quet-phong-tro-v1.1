@@ -71,9 +71,15 @@ FOLLOWING_IMAGE_GROUPS = {
     "nguồn phòng nv home",
     "nguồn trọ 333land",
     "nguồn phòng - ctv - th homes",
+    "margot realty - nguồn phòng",
+}
+STICKER_SEPARATOR_GROUPS = {
+    "margot realty - nguồn phòng",
 }
 PAGE_IMAGE_ADJACENCY_GAPS = {
     "nguồn phòng - ctv - th homes": 2,
+    # MARGOT REALTY: sticker -> text -> album ảnh HD (có thể tách nhiều bubble ảnh)
+    "margot realty - nguồn phòng": 8,
     # NV HOME: có thể có 5-10 ảnh, video duration 00:xx, reaction, sticker mèo xen kẽ
     "nguồn phòng nv home": 15,
     # LAN GẤU HOME: có video 00:xx, chia trục 01, trục 02 và nhiều ảnh đi sau
@@ -402,7 +408,7 @@ def _is_time_compatible(
     target_msg: Dict[str, Any],
     candidate_msg: Dict[str, Any],
     direction: str = "following",
-    max_gap_minutes: int = 3,
+    max_gap_minutes: int = 5,
 ) -> bool:
     """Kiểm tra mốc thời gian gửi giữa bài đăng và bubble ảnh có nằm trong cửa sổ hợp lệ không."""
     t_target = target_msg.get("_msg_time")
@@ -455,6 +461,7 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
     new_post_indicators = [
         r"^(?:💰|🏡|🏠|🎯|📍|🏢|🏬|🌹|🌷|🌺|✨|\ud83c\udf39)\s*(?:phòng|căn\s*hộ|studio|ccmn|khu|\d+\s*%|mã|địa\s*chỉ|tưng\s*bừng|chỉ\s*còn|còn\s*duy\s*nhất)",
         r"^(?:mã|ma)\s*[:\-]?\s*[a-z0-9_\-]+",
+        r"^(?:💳\s*giá|✧\s*phòng|📍\s*địa\s*chỉ|🏠\s*địa\s*chỉ)\s*:",
         r"^(?:tưng\s*bừng\s*khai\s*trương|khai\s*trương\s*toà\s*nhà|chỉ\s*còn\s*duy\s*nhất|còn\s*duy\s*nhất\s*\d*\s*phòng)",
     ]
     for pattern in new_post_indicators:
@@ -630,13 +637,24 @@ def _attach_preceding_images(
 
 def _attach_following_images(
     messages: List[Dict[str, Any]],
+    group_name: str = "",
 ) -> tuple:
     paired_messages = []
     unmatched_messages = []
     current_target = None
     previous_target = None
+    is_sticker_separator_group = bool(
+        group_name and _is_group_in_set(group_name, STICKER_SEPARATOR_GROUPS)
+    )
 
     for source_message in messages:
+        if source_message.get("_is_sticker_separator"):
+            if current_target is not None and (
+                is_sticker_separator_group or len(current_target.get("images", [])) > 0
+            ):
+                current_target = None
+                previous_target = None
+            continue
         if source_message.get("_is_boundary_only"):
             current_target = None
             previous_target = None
@@ -731,7 +749,7 @@ def _prepare_group_messages(
     if _is_group_in_set(group_name, PRECEDING_IMAGE_GROUPS):
         return _attach_preceding_images(messages)
     # Mọi nhóm khác mặc định dùng _attach_following_images (có hỗ trợ ghép cả trước lẫn sau)
-    return _attach_following_images(messages)
+    return _attach_following_images(messages, group_name=group_name)
 
 
 def _has_multiple_listing_addresses(raw_text: str) -> bool:
@@ -768,7 +786,7 @@ def _pair_page_images_with_messages(
     room_messages: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     norm_group = _normalize_group_label(group_name)
-    max_bubble_gap = 2
+    max_bubble_gap = 8
     for gap_group, gap in PAGE_IMAGE_ADJACENCY_GAPS.items():
         norm_gap = _normalize_group_label(gap_group)
         if norm_gap == norm_group or norm_gap in norm_group or norm_group in norm_gap:
@@ -790,13 +808,26 @@ def _pair_page_images_with_messages(
                 assigned_image_keys.add(key)
 
     generic_senders = {"", "thành viên nhóm", "zalo", "người dùng"}
-    last_known_sender = ""
-    for rec in sorted(bubble_records, key=lambda x: x.get("bubble_index") or 0):
-        s_val = (rec.get("sender") or "").strip()
-        if _normalize_message_text(s_val) not in generic_senders:
-            last_known_sender = s_val
-        elif last_known_sender and not rec.get("is_text_candidate"):
-            rec["sender"] = last_known_sender
+    sorted_records = sorted(bubble_records, key=lambda x: x.get("bubble_index") or 0)
+    if is_following:
+        last_known_sender = ""
+        for rec in sorted_records:
+            s_val = (rec.get("sender") or "").strip()
+            if _normalize_message_text(s_val) not in generic_senders:
+                last_known_sender = s_val
+            elif last_known_sender and not rec.get("is_text_candidate"):
+                rec["sender"] = last_known_sender
+    else:
+        # Với nhóm ảnh gửi TRƯỚC bài đăng (is_preceding), kế thừa ngược từ bài đăng phía dưới
+        next_known_sender = ""
+        for rec in reversed(sorted_records):
+            s_val = (rec.get("sender") or "").strip()
+            if rec.get("is_text_candidate") and _normalize_message_text(s_val) not in generic_senders:
+                next_known_sender = s_val
+            elif next_known_sender and not rec.get("is_text_candidate") and _normalize_message_text(s_val) in generic_senders:
+                rec["sender"] = next_known_sender
+            elif _normalize_message_text(s_val) not in generic_senders:
+                next_known_sender = s_val
 
     record_by_key = {}
     for rec in bubble_records:
@@ -839,11 +870,29 @@ def _pair_page_images_with_messages(
                     for b_rec in bubble_records:
                         r_idx = b_rec.get("bubble_index")
                         if r_idx is not None and nearest_index < r_idx <= bubble_index:
-                            is_short_label = b_rec.get("is_boundary_only") and len((b_rec.get("raw_text") or "").strip()) < 25
+                            b_raw = (b_rec.get("raw_text") or "").strip()
+                            is_sub_label = bool(
+                                b_raw
+                                and len(b_raw) <= 65
+                                and re.match(
+                                    r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+|video|clip|ảnh)\b",
+                                    " ".join(b_raw.replace("\xa0", " ").split()).casefold(),
+                                )
+                            )
+                            has_real_text_gap = (
+                                r_idx < bubble_index
+                                and not b_rec.get("is_text_candidate")
+                                and not is_sub_label
+                                and not _is_image_attachment_metadata(b_raw)
+                                and bool(_strip_reaction_tokens(b_raw))
+                                and len(_normalize_message_text(b_raw)) >= 12
+                            )
                             if (
                                 (r_idx < bubble_index and b_rec.get("is_text_candidate"))
-                                or (b_rec.get("is_boundary_only") and not is_short_label)
+                                or b_rec.get("is_boundary_only")
+                                or (b_rec.get("is_sticker_separator") and (len(target_candidate.get("images", [])) > 0 or _is_group_in_set(group_name, STICKER_SEPARATOR_GROUPS)))
                                 or b_rec.get("is_duplicate")
+                                or has_real_text_gap
                                 or not _is_sender_compatible(target_candidate, {"sender": b_rec.get("sender", "")})
                                 or not _is_time_compatible(target_candidate, {"_msg_time": b_rec.get("msg_time"), "raw_text": b_rec.get("raw_text", "")}, direction="following")
                                 or _is_different_listing_boundary(

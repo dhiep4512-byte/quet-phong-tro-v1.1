@@ -67,6 +67,37 @@ from src.zalo_browser import (
 )
 
 
+_FIND_SCROLL_CONTAINER_JS = """
+const _findChatScrollEl = () => {
+    const baseSel = '#chatViewContainer, .chat-message-list, .message-view__scroll, [data-id="div_Messages_Wrapper"], .message-view';
+    const baseNodes = Array.from(document.querySelectorAll(baseSel));
+    const candidates = [];
+    for (const n of baseNodes) {
+        candidates.push(n);
+        for (const child of n.querySelectorAll('div, section, main')) {
+            candidates.push(child);
+        }
+    }
+    let best = null;
+    let bestGap = 0;
+    for (const c of candidates) {
+        if (!c || typeof c.scrollHeight !== 'number' || typeof c.clientHeight !== 'number') continue;
+        const gap = c.scrollHeight - c.clientHeight;
+        if (gap <= 10) continue;
+        const style = getComputedStyle(c);
+        const oy = (style && style.overflowY) || '';
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+            if (!best || gap > bestGap) {
+                best = c;
+                bestGap = gap;
+            }
+        }
+    }
+    return best || baseNodes[0] || null;
+};
+"""
+
+
 class ZaloCollector:
     def __init__(self, headless: bool = False):
         self.headless = headless
@@ -319,19 +350,55 @@ class ZaloCollector:
                         except Exception:
                             chat_ref_dt = None
 
-                        # Đảm bảo khung chat ở vị trí đáy trước khi kiểm tra và thu thập cuốn chiếu từ dưới lên
+                        # Đảm bảo khung chat ở vị trí đáy ổn định trước khi kiểm tra và thu thập cuốn chiếu từ dưới lên
                         try:
-                            page.evaluate(
-                                """() => {
-                                    const el = document.querySelector(
-                                        '#chatViewContainer, .chat-message-list, .message-view__scroll, [data-id="div_Messages_Wrapper"], .message-view'
-                                    );
-                                    if (el) {
-                                        el.scrollTop = el.scrollHeight;
-                                    }
-                                }"""
-                            )
-                            _wait_page_ms(page, 350)
+                            prev_bottom_sig = None
+                            for _bottom_try in range(4):
+                                bottom_state = page.evaluate(
+                                    f"""(sel) => {{
+                                        {_FIND_SCROLL_CONTAINER_JS}
+                                        const jumpBtn = document.querySelector('[class*="scroll-to-bottom"], [class*="unread-below"], [data-id*="scrollBottom"]');
+                                        if (jumpBtn && jumpBtn.offsetParent !== null) {{
+                                            try {{ jumpBtn.click(); }} catch (e) {{}}
+                                        }}
+                                        const el = _findChatScrollEl();
+                                        if (el) {{
+                                            el.scrollTop = el.scrollHeight;
+                                        }}
+                                        const nodes = Array.from(document.querySelectorAll(sel));
+                                        const lastNode = nodes.length ? nodes[nodes.length - 1] : null;
+                                        if (lastNode) {{
+                                            try {{ lastNode.scrollIntoView({{ behavior: 'instant', block: 'end' }}); }} catch (e) {{}}
+                                        }}
+                                        if (!el && !lastNode) return null;
+                                        return {{
+                                            scrollTop: el ? el.scrollTop : 0,
+                                            scrollHeight: el ? el.scrollHeight : 0,
+                                            clientHeight: el ? el.clientHeight : 0,
+                                            bubbleCount: nodes.length,
+                                            lastText: lastNode ? (lastNode.innerText || '').trim().slice(-80) : ''
+                                        }};
+                                    }}""",
+                                    message_selector,
+                                )
+                                self._wait_page_ms(page, 300)
+                                if not isinstance(bottom_state, dict):
+                                    break
+                                cur_sig = (
+                                    bottom_state.get("scrollHeight", 0),
+                                    bottom_state.get("bubbleCount", 0),
+                                    bottom_state.get("lastText", ""),
+                                )
+                                at_bottom = (
+                                    bottom_state.get("scrollHeight", 0) <= bottom_state.get("clientHeight", 0) + 20
+                                    or (
+                                        bottom_state.get("scrollTop", 0) + bottom_state.get("clientHeight", 0)
+                                        >= bottom_state.get("scrollHeight", 0) - 20
+                                    )
+                                )
+                                if at_bottom and cur_sig == prev_bottom_sig:
+                                    break
+                                prev_bottom_sig = cur_sig
                         except Exception:
                             pass
 
@@ -341,7 +408,7 @@ class ZaloCollector:
                             else None
                         )
                         # Kiểm tra nhanh ở đáy khung chat: chỉ dừng cuộn sớm nếu >= 3 tin mới nhất liên tiếp
-                        # đã có trong existing_hashes VÀ không có timestamp DOM mới hơn since_cutoff.
+                        # đã có trong existing_hashes VÀ (khi có since_cutoff) có timestamp DOM thực sự cũ hơn since_cutoff.
                         if existing_hashes:
                             try:
                                 initial_bubbles = message_locator.all()
@@ -355,22 +422,33 @@ class ZaloCollector:
                                                 try:
                                                     dom_t_str = b.evaluate(
                                                         """(el) => {
-                                                            const timeEls = el.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
-                                                            for (const tEl of timeEls) {
-                                                                if (!tEl.closest('[class*="quote"]')) {
-                                                                    const t = (tEl.innerText || '').trim();
-                                                                    if (t) return t;
+                                                            const pickTime = (root) => {
+                                                                if (!root) return '';
+                                                                const timeEls = root.querySelectorAll('.card-send-time__sendTime, .msg-time, [class*="sendTime"], [class*="message-time"]');
+                                                                for (const tEl of timeEls) {
+                                                                    if (!tEl.closest('[class*="quote"]')) {
+                                                                        const t = (tEl.innerText || '').trim();
+                                                                        if (t) return t;
+                                                                    }
                                                                 }
+                                                                return '';
+                                                            };
+                                                            let t = pickTime(el);
+                                                            if (!t) {
+                                                                const grp = el.closest('.chat-group, .message-group');
+                                                                if (grp) t = pickTime(grp);
                                                             }
-                                                            return '';
+                                                            return t;
                                                         }"""
                                                     )
-                                                    if dom_t_str:
+                                                    if dom_t_str and isinstance(dom_t_str, str):
                                                         b_dom_time = parse_zalo_message_time(dom_t_str, reference_dt=chat_ref_dt)
                                                 except Exception:
                                                     b_dom_time = None
-                                            if b_dom_time is not None and b_dom_time >= since_cutoff:
-                                                break
+                                                # Khi có mốc since_cutoff mà tin gộp không đọc được giờ -> không dừng sớm,
+                                                # để vòng cuộn chính kiểm tra chính xác theo dateLabel + domTime.
+                                                if b_dom_time is None or b_dom_time >= since_cutoff:
+                                                    break
                                             consecutive_existing += 1
                                             if consecutive_existing >= 3:
                                                 _safe_print(f"[Zalo] Nhóm '{group_name}': 3 tin mới nhất liên tiếp đã được quét ở lần trước, dừng cuộn.")
@@ -411,8 +489,28 @@ class ZaloCollector:
                         older_timed_streak = 0
                         running_ref_dt = chat_ref_dt
                         last_seen_b_time = None
+                        prev_step_keys = set()
                         # Thu thập cuốn chiếu từ đáy lên trên để tránh virtualized list gỡ tin đáy khỏi DOM
                         for _scroll_step in range(scroll_attempts + 1):
+                            step_anchor_scroll = None
+                            try:
+                                _s_state = page.evaluate(
+                                    f"""() => {{
+                                        {_FIND_SCROLL_CONTAINER_JS}
+                                        const el = _findChatScrollEl();
+                                        if (!el) return null;
+                                        return {{
+                                            scrollTop: el.scrollTop || 0,
+                                            clientHeight: el.clientHeight || 800,
+                                            scrollHeight: el.scrollHeight || 0
+                                        }};
+                                    }}"""
+                                )
+                                if isinstance(_s_state, dict):
+                                    step_anchor_scroll = _s_state
+                            except Exception:
+                                step_anchor_scroll = None
+
                             curr_bubbles = message_locator.all()
                             dom_snapshot = []
                             try:
@@ -459,6 +557,13 @@ class ZaloCollector:
                                             for (let i = dividers.length - 1; i >= 0; i--) {
                                                 if (dividers[i].top <= rectTop + 4) {
                                                     dateLabel = dividers[i].text;
+                                                    break;
+                                                }
+                                            }
+                                            let nextDateLabel = '';
+                                            for (let i = 0; i < dividers.length; i++) {
+                                                if (dividers[i].top > rectTop + 4) {
+                                                    nextDateLabel = dividers[i].text;
                                                     break;
                                                 }
                                             }
@@ -517,8 +622,16 @@ class ZaloCollector:
                                             const mediaEls = skip ? [] : el.querySelectorAll(
                                                 'img, [style*="background-image"], [data-src], [data-original], [data-lazy-src], [data-origin-src], [data-hd], .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture'
                                             );
-                                            const hasMedia = mediaEls.length > 0;
                                             const imgEls = skip ? [] : Array.from(el.querySelectorAll('img'));
+                                            const isStickerOnlyImg = (im) => {
+                                                const s = (im.getAttribute('src') || im.getAttribute('data-src') || '').toLowerCase();
+                                                return s.includes('sticker') || s.includes('stc-chat.zdn.vn') || s.includes('/api/emoticon/');
+                                            };
+                                            const hasSticker = !skip && (
+                                                !!el.querySelector('[class*="sticker"]') ||
+                                                (imgEls.length > 0 && imgEls.every(isStickerOnlyImg))
+                                            );
+                                            const hasMedia = mediaEls.length > 0 && !hasSticker;
                                             const imgSrcs = imgEls.map(
                                                 im => im.getAttribute('src') || im.getAttribute('data-src') || ''
                                             ).filter(Boolean);
@@ -526,7 +639,21 @@ class ZaloCollector:
                                                 const s = im.getAttribute('src') || '';
                                                 return s !== '' && !s.startsWith('data:image/svg') && !s.includes('R0lGODlhAQAB') && im.complete && im.naturalWidth > 0;
                                             });
-                                            return { skip, uid, scanUid, dateLabel, sender, domTime, imgSrcs, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady };
+                                            let hasPlusOverlay = false;
+                                            if (!skip && hasMedia) {
+                                                const mediaContainer = el.querySelector('.photo-item, .picture-item, .image-item, .chat-image, [class*="album"], [class*="media"], [class*="image-grid"], div.picture') || el;
+                                                const badgeEls = mediaContainer.querySelectorAll('span, div, p');
+                                                for (const be of badgeEls) {
+                                                    if (be.children.length === 0) {
+                                                        const bt = (be.innerText || '').trim();
+                                                        if (/^\\+\\d{1,3}$/.test(bt)) {
+                                                            hasPlusOverlay = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            return { skip, uid, scanUid, dateLabel, nextDateLabel, sender, domTime, imgSrcs, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay };
                                         });
                                     }""",
                                     message_selector,
@@ -535,8 +662,7 @@ class ZaloCollector:
                                 dom_snapshot = []
 
                             use_dom_snapshot = len(dom_snapshot) == len(curr_bubbles) and len(dom_snapshot) > 0
-                            step_had_newer = False
-                            step_older_count = 0
+                            step_seen_keys = set()
 
                             for rev_offset, bubble in enumerate(reversed(curr_bubbles)):
                                 orig_idx = len(curr_bubbles) - 1 - rev_offset
@@ -548,16 +674,22 @@ class ZaloCollector:
                                 try:
                                     pre_text = snap["rawText"] if (use_dom_snapshot and "rawText" in snap) else bubble.inner_text().strip()
                                     non_quote_text = snap.get("nonQuoteText") or ""
-                                    if non_quote_text and non_quote_text != pre_text and is_out_of_stock_message(non_quote_text):
-                                        continue
                                     time_fallback_text = non_quote_text or pre_text
                                     parsed_label_dt = (
                                         self._parse_date_label(snap.get("dateLabel", ""), now_vn)
                                         if snap.get("dateLabel")
                                         else None
                                     )
+                                    next_label_dt = (
+                                        self._parse_date_label(snap.get("nextDateLabel", ""), now_vn)
+                                        if snap.get("nextDateLabel")
+                                        else None
+                                    )
                                     if parsed_label_dt is not None:
                                         running_ref_dt = parsed_label_dt
+                                    elif next_label_dt is not None and running_ref_dt is not None and running_ref_dt.date() >= next_label_dt.date():
+                                        # Divider nằm ngay dưới bubble -> bubble thuộc ngày trước ngày của divider đó
+                                        running_ref_dt = (next_label_dt - timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=0)
                                     bubble_ref_dt = parsed_label_dt or running_ref_dt
 
                                     dom_time_str = snap.get("domTime", "")
@@ -574,31 +706,20 @@ class ZaloCollector:
                                         and last_seen_b_time is not None
                                         and bool(dom_time_str)
                                         and b_time > last_seen_b_time + timedelta(hours=2)
+                                        and (
+                                            (last_seen_b_time.hour <= 5 and b_time.hour >= 18)
+                                            or (next_label_dt is not None and b_time.date() >= next_label_dt.date())
+                                        )
                                     ):
                                         b_time = b_time - timedelta(days=1)
-                                        running_ref_dt = b_time.replace(hour=0, minute=0, second=0, microsecond=0)
+                                        running_ref_dt = b_time.replace(hour=23, minute=59, second=59, microsecond=0)
 
                                     if b_time is not None and is_reliable_time:
                                         if last_seen_b_time is None or b_time <= last_seen_b_time + timedelta(hours=2):
                                             last_seen_b_time = b_time
                                             if parsed_label_dt is None:
-                                                running_ref_dt = b_time.replace(hour=0, minute=0, second=0, microsecond=0)
-
-                                    if since_cutoff is not None:
-                                        if b_time is not None and b_time < since_cutoff:
-                                            step_older_count += 1
-                                            if bool(dom_time_str):
-                                                older_timed_streak += 1
-                                            # Chỉ dừng toàn vòng cuộn khi gặp >= 3 bubble liên tiếp có dom_time_str cũ hơn mốc
-                                            if older_timed_streak >= 3:
-                                                reached_since_time = True
-                                                break
-                                            # Nếu mới gặp < 3 bubble cũ hơn mốc: skip nó
-                                            continue
-                                        elif b_time is not None:
-                                            older_timed_streak = 0
-                                            step_had_newer = True
-                                        # b_time is None: không reset older_timed_streak và không đánh dấu step_had_newer
+                                                end_of_b_day = b_time.replace(hour=23, minute=59, second=59, microsecond=0)
+                                                running_ref_dt = min(now_vn, end_of_b_day) if b_time.date() == now_vn.date() else end_of_b_day
 
                                     dom_id = snap.get("uid", "")
                                     scan_uid = snap.get("scanUid", "")
@@ -628,6 +749,74 @@ class ZaloCollector:
                                     else:
                                         raw_sig = f"{pre_text}|{len(pre_text)}|{'|'.join(img_srcs)}"
                                         bubble_key = f"h:{hashlib.sha256(raw_sig.encode('utf-8')).hexdigest()}"
+                                    step_seen_keys.add(bubble_key)
+
+                                    if non_quote_text and non_quote_text != pre_text and is_out_of_stock_message(non_quote_text):
+                                        if bubble_key not in seen_bubble_keys:
+                                            seen_bubble_keys.add(bubble_key)
+                                            bubble_records.append(
+                                                {
+                                                    "bubble_index": 0,
+                                                    "bubble_key": bubble_key,
+                                                    "scan_uid": scan_uid,
+                                                    "raw_text": pre_text,
+                                                    "is_text_candidate": False,
+                                                    "is_boundary_only": True,
+                                                    "sender": snap.get("sender") or "Thành viên nhóm",
+                                                    "msg_time": b_time,
+                                                }
+                                            )
+                                            group_messages.append(
+                                                {
+                                                    "_is_boundary_only": True,
+                                                    "raw_text": pre_text,
+                                                    "sender": snap.get("sender") or "Thành viên nhóm",
+                                                    "_msg_time": b_time,
+                                                    "_bubble_index": 0,
+                                                    "_bubble_key": bubble_key,
+                                                    "_scan_uid": scan_uid,
+                                                }
+                                            )
+                                        continue
+
+                                    if since_cutoff is not None:
+                                        if b_time is not None and b_time < since_cutoff:
+                                            if bool(dom_time_str):
+                                                older_timed_streak += 1
+                                            if bubble_key not in seen_bubble_keys and len(_normalize_message_text(pre_text)) >= 15:
+                                                seen_bubble_keys.add(bubble_key)
+                                                bubble_records.append(
+                                                    {
+                                                        "bubble_index": 0,
+                                                        "bubble_key": bubble_key,
+                                                        "scan_uid": scan_uid,
+                                                        "raw_text": pre_text,
+                                                        "is_text_candidate": False,
+                                                        "is_boundary_only": True,
+                                                        "sender": snap.get("sender") or "Thành viên nhóm",
+                                                        "msg_time": b_time,
+                                                    }
+                                                )
+                                                group_messages.append(
+                                                    {
+                                                        "_is_boundary_only": True,
+                                                        "_is_cutoff_skip": True,
+                                                        "raw_text": pre_text,
+                                                        "sender": snap.get("sender") or "Thành viên nhóm",
+                                                        "_msg_time": b_time,
+                                                        "_bubble_index": 0,
+                                                        "_bubble_key": bubble_key,
+                                                        "_scan_uid": scan_uid,
+                                                    }
+                                                )
+                                            # Chỉ dừng toàn vòng cuộn khi gặp >= 3 bubble liên tiếp có dom_time_str cũ hơn mốc
+                                            if older_timed_streak >= 3:
+                                                reached_since_time = True
+                                                break
+                                            continue
+                                        elif b_time is not None:
+                                            older_timed_streak = 0
+
                                     if bubble_key in seen_bubble_keys:
                                         continue
                                     seen_bubble_keys.add(bubble_key)
@@ -647,8 +836,35 @@ class ZaloCollector:
                                     if (need_expand_check or need_media_scan) and use_dom_snapshot and scan_uid:
                                         pinned = page.locator(f'[data-zalo-scan-uid="{scan_uid}"]').first
                                         if pinned.count() == 0:
-                                            # Node đã bị virtual scroll gỡ khỏi DOM trước khi đọc ảnh -> bỏ qua thay vì đọc nhầm nth(orig_idx)
-                                            seen_bubble_keys.discard(bubble_key)
+                                            # Node đã bị virtual scroll gỡ khỏi DOM trước khi đọc ảnh -> giữ ranh giới nếu là text/sticker
+                                            if len(_normalize_message_text(pre_text)) >= 15 or snap.get("hasSticker"):
+                                                bubble_records.append(
+                                                    {
+                                                        "bubble_index": 0,
+                                                        "bubble_key": bubble_key,
+                                                        "scan_uid": scan_uid,
+                                                        "raw_text": pre_text,
+                                                        "is_text_candidate": False,
+                                                        "is_boundary_only": True,
+                                                        "is_sticker_separator": bool(snap.get("hasSticker")),
+                                                        "sender": snap.get("sender") or "Thành viên nhóm",
+                                                        "msg_time": b_time,
+                                                    }
+                                                )
+                                                group_messages.append(
+                                                    {
+                                                        "_is_boundary_only": True,
+                                                        "_is_sticker_separator": bool(snap.get("hasSticker")),
+                                                        "raw_text": pre_text,
+                                                        "sender": snap.get("sender") or "Thành viên nhóm",
+                                                        "_msg_time": b_time,
+                                                        "_bubble_index": 0,
+                                                        "_bubble_key": bubble_key,
+                                                        "_scan_uid": scan_uid,
+                                                    }
+                                                )
+                                            else:
+                                                seen_bubble_keys.discard(bubble_key)
                                             continue
                                         active_bubble = pinned
 
@@ -696,7 +912,10 @@ class ZaloCollector:
                                     )
 
                                     if is_duplicate_hash:
-                                        duplicate_img_urls.update(img_srcs)
+                                        duplicate_img_urls.update(
+                                            u for u in img_srcs
+                                            if u and not u.startswith(("data:", "blob:")) and "R0lGODlhAQAB" not in u
+                                        )
                                         bubble_records.append(
                                             {
                                                 "bubble_index": 0,
@@ -728,40 +947,52 @@ class ZaloCollector:
                                             try:
                                                 img_candidates = active_bubble.locator("img, [style*='background-image'], [data-src], .photo-item, .chat-image")
                                                 candidate_count = img_candidates.count()
-                                                if candidate_count > 2:
+                                                if candidate_count > 0:
                                                     try:
                                                         active_bubble.evaluate("""async (b) => {
                                                             const items = b.querySelectorAll('img, [style*="background-image"], [data-src], .photo-item, .chat-image, div.picture');
                                                             for (const el of items) {
-                                                                try {
-                                                                    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-                                                                } catch (e) {}
+                                                                const r = el.getBoundingClientRect();
+                                                                if (r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > (window.innerHeight || 900)) {
+                                                                    try {
+                                                                        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                                                                    } catch (e) {}
+                                                                }
                                                             }
                                                         }""")
                                                     except Exception:
                                                         pass
-                                                    _poll_deadline = time.time() + 1.5
+                                                    _poll_deadline = time.time() + (2.8 if candidate_count > 2 else 1.8)
+                                                    _last_ready_count = -1
+                                                    _stagnant_since = time.time()
                                                     while time.time() < _poll_deadline:
                                                         try:
-                                                            _all_ready = active_bubble.evaluate("""(b) => {
+                                                            _img_status = active_bubble.evaluate("""(b) => {
                                                                 const imgs = Array.from(b.querySelectorAll('img'));
-                                                                if (imgs.length === 0) return true;
-                                                                return imgs.every(img => {
+                                                                if (imgs.length === 0) return { allReady: true, readyCount: 0 };
+                                                                let readyCount = 0;
+                                                                for (const img of imgs) {
                                                                     const src = img.getAttribute('src') || '';
-                                                                    return src !== '' && !src.startsWith('data:image/svg') && !src.includes('R0lGODlhAQAB') && img.complete && img.naturalWidth > 0;
-                                                                });
+                                                                    if (src !== '' && !src.startsWith('data:image/svg') && !src.includes('R0lGODlhAQAB') && img.complete && img.naturalWidth > 0) {
+                                                                        readyCount++;
+                                                                    }
+                                                                }
+                                                                return { allReady: readyCount === imgs.length, readyCount };
                                                             }""")
-                                                            if _all_ready:
+                                                            if isinstance(_img_status, dict):
+                                                                if _img_status.get("allReady"):
+                                                                    break
+                                                                rc = _img_status.get("readyCount", 0)
+                                                                if rc > _last_ready_count:
+                                                                    _last_ready_count = rc
+                                                                    _stagnant_since = time.time()
+                                                                elif time.time() - _stagnant_since >= 1.2:
+                                                                    break
+                                                            elif _img_status:
                                                                 break
                                                         except Exception:
                                                             break
-                                                        time.sleep(0.05)
-                                                elif candidate_count > 0:
-                                                    active_bubble.wait_for_selector(
-                                                        "img[src]:not([src='']), [style*='background-image'], [data-src]",
-                                                        timeout=1200,
-                                                        state="attached",
-                                                    )
+                                                        time.sleep(0.08)
                                                 elif has_expanded:
                                                     time.sleep(0.25)
                                             except Exception:
@@ -773,34 +1004,118 @@ class ZaloCollector:
                                             group_name,
                                             text,
                                         )
-                                        # Nếu bubble có dấu hiệu album bị ẩn (+N) và lấy được ít ảnh, mở viewer lấy đủ ảnh
+                                        # Nếu bubble có dấu hiệu album bị ẩn (+N), mở Photo Viewer duyệt hết các ảnh
                                         try:
-                                            has_plus_overlay = bool(re.search(r"(?:^|\s)\+\d+(?:\s|$)", text)) or active_bubble.evaluate(
-                                                """(el) => /\\+\\d+/.test(el.innerText || '')"""
-                                            )
-                                            if has_plus_overlay and len(images) < 6:
+                                            has_plus_overlay = bool(snap.get("hasPlusOverlay")) if use_dom_snapshot else bool(re.search(r"(?:^|\s)\+\d{1,3}(?:\s|$)", text))
+                                            if not has_plus_overlay and use_dom_snapshot:
+                                                has_plus_overlay = bool(
+                                                    active_bubble.evaluate(
+                                                        """(el) => {
+                                                            const mediaScope = el.querySelector('.photo-item, .picture-item, .image-item, .chat-image, [class*="album"], [class*="media"], div.picture') || el;
+                                                            for (const n of mediaScope.querySelectorAll('span, div, p')) {
+                                                                if (n.children.length === 0 && /^\\+\\d{1,3}$/.test((n.innerText || '').trim())) return true;
+                                                            }
+                                                            return false;
+                                                        }"""
+                                                    )
+                                                )
+                                            if has_plus_overlay and len(images) < MAX_IMAGES_PER_ROOM:
                                                 first_img = active_bubble.locator("img").first
                                                 if first_img.count() > 0:
+                                                    viewer_saved_scroll = None
+                                                    try:
+                                                        _vs = page.evaluate(f"() => {{ {_FIND_SCROLL_CONTAINER_JS}; const el = _findChatScrollEl(); return el ? el.scrollTop : null; }}")
+                                                        if isinstance(_vs, (int, float)):
+                                                            viewer_saved_scroll = _vs
+                                                    except Exception:
+                                                        pass
                                                     try:
                                                         first_img.click(timeout=1000)
-                                                        page.wait_for_selector(".image-show__thumb, .photo-viewer, [class*='image-viewer']", timeout=1500)
-                                                        time.sleep(0.3)
-                                                        viewer_loc = page.locator(".image-show__thumb, .photo-viewer, [class*='image-viewer']").first
-                                                        if viewer_loc.count() > 0:
-                                                            v_imgs, v_errs = self._save_message_images(page.request, viewer_loc, group_name, text)
+                                                        page.wait_for_selector(".photo-viewer, [class*='image-viewer'], .image-show, .image-show__thumb", timeout=1800)
+                                                        self._wait_page_ms(page, 300)
+                                                        viewer_root = page.locator(".photo-viewer, [class*='image-viewer'], .image-show").first
+                                                        if viewer_root.count() == 0:
+                                                            viewer_root = page.locator(".image-show__thumb").first
+                                                        if viewer_root.count() > 0:
                                                             existing_paths = {img.get("path") for img in images if img.get("path")}
+                                                            # Cuộn thanh thumbnail để render hết thumb lazy-load
+                                                            try:
+                                                                viewer_root.evaluate("""async (vr) => {
+                                                                    const thumbs = Array.from(vr.querySelectorAll('.image-show__thumb, [class*="thumb"]'));
+                                                                    for (const t of thumbs) {
+                                                                        try { t.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (e) {}
+                                                                    }
+                                                                }""")
+                                                                self._wait_page_ms(page, 200)
+                                                            except Exception:
+                                                                pass
+                                                            v_imgs, v_errs = self._save_message_images(page.request, viewer_root, group_name, text)
                                                             for vi in v_imgs:
                                                                 if vi.get("path") and vi.get("path") not in existing_paths:
                                                                     images.append(vi)
                                                                     existing_paths.add(vi.get("path"))
                                                             image_errors.extend(v_errs)
+
+                                                            # Duyệt từng slide bằng ArrowRight để lấy đủ ảnh HD bị ẩn khỏi thanh thumb
+                                                            seen_main_srcs = set()
+                                                            unchanged_steps = 0
+                                                            last_main_src = None
+                                                            for _slide_idx in range(MAX_IMAGES_PER_ROOM):
+                                                                if len(images) >= MAX_IMAGES_PER_ROOM:
+                                                                    break
+                                                                cur_main_src = None
+                                                                try:
+                                                                    cur_main_src = viewer_root.evaluate("""(vr) => {
+                                                                        const imgs = Array.from(vr.querySelectorAll('img'));
+                                                                        let best = null;
+                                                                        let bestArea = 0;
+                                                                        for (const im of imgs) {
+                                                                            const s = (im.currentSrc || im.getAttribute('src') || '').trim();
+                                                                            if (!s || s.startsWith('data:image/svg') || s.includes('R0lGODlhAQAB')) continue;
+                                                                            const w = im.naturalWidth || im.clientWidth || 0;
+                                                                            const h = im.naturalHeight || im.clientHeight || 0;
+                                                                            if (w * h > bestArea) {
+                                                                                bestArea = w * h;
+                                                                                best = s;
+                                                                            }
+                                                                        }
+                                                                        return best || '';
+                                                                    }""")
+                                                                except Exception:
+                                                                    cur_main_src = ""
+                                                                if isinstance(cur_main_src, str) and cur_main_src:
+                                                                    if cur_main_src in seen_main_srcs and _slide_idx > 0:
+                                                                        break
+                                                                    seen_main_srcs.add(cur_main_src)
+                                                                    if cur_main_src == last_main_src:
+                                                                        unchanged_steps += 1
+                                                                        if unchanged_steps >= 2:
+                                                                            break
+                                                                    else:
+                                                                        unchanged_steps = 0
+                                                                        last_main_src = cur_main_src
+                                                                s_imgs, _ = self._save_message_images(page.request, viewer_root, group_name, text)
+                                                                for vi in s_imgs:
+                                                                    if vi.get("path") and vi.get("path") not in existing_paths:
+                                                                        images.append(vi)
+                                                                        existing_paths.add(vi.get("path"))
+                                                                try:
+                                                                    page.keyboard.press("ArrowRight")
+                                                                    self._wait_page_ms(page, 220)
+                                                                except Exception:
+                                                                    break
                                                     finally:
                                                         try:
                                                             page.keyboard.press("Escape")
-                                                            time.sleep(0.15)
+                                                            self._wait_page_ms(page, 150)
                                                             close_btn = page.locator("[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, [title='Đóng']").first
                                                             if close_btn.count() > 0 and close_btn.is_visible():
                                                                 close_btn.click(timeout=500)
+                                                            if viewer_saved_scroll is not None:
+                                                                page.evaluate(
+                                                                    f"(st) => {{ {_FIND_SCROLL_CONTAINER_JS}; const el = _findChatScrollEl(); if (el) el.scrollTop = st; }}",
+                                                                    viewer_saved_scroll,
+                                                                )
                                                         except Exception:
                                                             pass
                                         except Exception:
@@ -838,7 +1153,7 @@ class ZaloCollector:
                                                 r"bình thạnh|gò vấp|tân bình|tân phú|phú nhuận|thủ đức|quận\s*\d+)\b",
                                                 norm_candidate,
                                             )
-                                            or re.search(r"(?:🏠|🏡|📍|🏢|⛳|🏩)\s*[^\n]{4,}", text)
+                                            or re.search(r"(?:🏠|🏡|📍|🏢|⛳|🏩|🗺|📌|🚩)\s*[^\n]{4,}", text)
                                         )
                                         has_room = bool(
                                             re.search(
@@ -859,11 +1174,15 @@ class ZaloCollector:
                                         ):
                                             is_text_candidate = False
 
+                                    is_sticker_sep = bool(snap.get("hasSticker")) and not is_text_candidate and not images and not image_errors
                                     is_boundary = (
                                         not is_text_candidate
                                         and not images
                                         and not image_errors
-                                        and self._is_boundary_non_candidate(text)
+                                        and (
+                                            self._is_boundary_non_candidate(text)
+                                            or (is_sticker_sep and _is_group_in_set(group_name, {"margot realty - nguồn phòng"}))
+                                        )
                                     )
                                     bubble_records.append(
                                         {
@@ -873,14 +1192,16 @@ class ZaloCollector:
                                             "raw_text": text,
                                             "is_text_candidate": is_text_candidate,
                                             "is_boundary_only": is_boundary,
+                                            "is_sticker_separator": is_sticker_sep,
                                             "sender": sender_name,
                                             "msg_time": b_time,
                                         }
                                     )
-                                    if is_boundary:
+                                    if is_boundary or is_sticker_sep:
                                         group_messages.append(
                                             {
-                                                "_is_boundary_only": True,
+                                                "_is_boundary_only": is_boundary,
+                                                "_is_sticker_separator": is_sticker_sep,
                                                 "raw_text": text,
                                                 "sender": sender_name,
                                                 "_msg_time": b_time,
@@ -927,26 +1248,64 @@ class ZaloCollector:
                                 break
                             if group_since_time is None and total_seen_bubbles >= bubble_context_limit:
                                 break
-                            if group_since_time and step_older_count > 0 and not step_had_newer:
-                                break
 
-                            # Cuộn lên khoảng 60% chiều cao khung chat (tối thiểu 450px) để vùng DOM gối đầu >= 40%
+                            # Cuộn lên từ neo step_anchor_scroll khoảng 45% chiều cao khung chat (gối đầu >= 55%),
+                            # tránh scroll_into_view/mouse.wheel cộng dồn gây nhảy cóc.
                             try:
-                                page.evaluate(
-                                    """() => {
-                                        const el = document.querySelector(
-                                            '#chatViewContainer, .chat-message-list, .message-view__scroll, [data-id="div_Messages_Wrapper"], .message-view'
-                                        );
-                                        if (el) {
-                                            const step = Math.max(450, Math.floor((el.clientHeight || 800) * 0.6));
-                                            el.scrollTop = Math.max(0, el.scrollTop - step);
-                                        }
-                                    }"""
+                                anchor_top_arg = step_anchor_scroll.get("scrollTop") if isinstance(step_anchor_scroll, dict) else None
+                                scroll_res = page.evaluate(
+                                    f"""(anchorTop) => {{
+                                        {_FIND_SCROLL_CONTAINER_JS}
+                                        const el = _findChatScrollEl();
+                                        if (!el) return null;
+                                        const baseTop = (typeof anchorTop === 'number' && anchorTop >= 0) ? anchorTop : el.scrollTop;
+                                        const step = Math.max(320, Math.floor((el.clientHeight || 800) * 0.45));
+                                        const targetTop = Math.max(0, baseTop - step);
+                                        el.scrollTop = targetTop;
+                                        return {{ before: baseTop, after: el.scrollTop, step }};
+                                    }}""",
+                                    anchor_top_arg,
                                 )
-                                page.mouse.wheel(0, -500)
+                                if isinstance(scroll_res, dict) and scroll_res.get("after") == scroll_res.get("before") and scroll_res.get("before", 0) > 0:
+                                    page.mouse.wheel(0, -350)
                             except Exception:
                                 pass
-                            time.sleep(0.35)
+                            self._wait_page_ms(page, 350)
+                            # Kiểm tra bất biến gối đầu: nếu cuộn quá xa không còn key trùng với step vừa quét -> lùi lại nửa bước
+                            if step_seen_keys:
+                                try:
+                                    overlap_check = page.evaluate(
+                                        """(args) => {
+                                            const nodes = Array.from(document.querySelectorAll(args.sel));
+                                            const prevSet = new Set(args.keys);
+                                            let overlap = false;
+                                            for (const el of nodes) {
+                                                const suid = el.getAttribute('data-zalo-scan-uid') || '';
+                                                const uid = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || suid;
+                                                if (uid && prevSet.has('id:' + uid)) {
+                                                    overlap = true;
+                                                    break;
+                                                }
+                                            }
+                                            return { count: nodes.length, overlap };
+                                        }""",
+                                        {"sel": message_selector, "keys": list(step_seen_keys)},
+                                    )
+                                    if isinstance(overlap_check, dict) and overlap_check.get("count", 0) > 0 and not overlap_check.get("overlap"):
+                                        page.evaluate(
+                                            f"""() => {{
+                                                {_FIND_SCROLL_CONTAINER_JS}
+                                                const el = _findChatScrollEl();
+                                                if (el && el.scrollTop > 0) {{
+                                                    const halfStep = Math.max(160, Math.floor((el.clientHeight || 800) * 0.22));
+                                                    el.scrollTop = el.scrollTop + halfStep;
+                                                }}
+                                            }}"""
+                                        )
+                                        self._wait_page_ms(page, 220)
+                                except Exception:
+                                    pass
+                            prev_step_keys = step_seen_keys
                             try:
                                 after_bubbles = message_locator.all()
                                 new_count = len(after_bubbles)
@@ -998,21 +1357,24 @@ class ZaloCollector:
                         # Nếu tin cuối cùng là bài đăng,
                         # cuộn xuống đáy và duyệt THUẬN CHIỀU từ ngay sau bài đăng cuối để nạp cụm ảnh HD phát sinh sau bài text.
                         is_following_grp = not _is_group_in_set(group_name, PRECEDING_IMAGE_GROUPS)
-                        if (
-                            is_following_grp
-                            and group_messages
-                            and group_messages[-1].get("_is_text_candidate")
-                        ):
+                        last_candidate_msg = None
+                        if is_following_grp and group_messages:
+                            for m in reversed(group_messages):
+                                if m.get("_is_boundary_only") or m.get("_is_sticker_separator"):
+                                    break
+                                if m.get("_is_text_candidate"):
+                                    last_candidate_msg = m
+                                    break
+                        if last_candidate_msg is not None:
                             try:
                                 page.evaluate(
-                                    """() => {
-                                        const el = document.querySelector(
-                                            '#chatViewContainer, .chat-message-list, .message-view__scroll, [data-id="div_Messages_Wrapper"], .message-view'
-                                        );
-                                        if (el) {
+                                    f"""() => {{
+                                        {_FIND_SCROLL_CONTAINER_JS}
+                                        const el = _findChatScrollEl();
+                                        if (el) {{
                                             el.scrollTop = el.scrollHeight;
-                                        }
-                                    }"""
+                                        }}
+                                    }}"""
                                 )
                                 time.sleep(0.5)
                                 latest_bubbles = message_locator.all()
@@ -1032,7 +1394,7 @@ class ZaloCollector:
                                     time.sleep(0.5)
                                     latest_bubbles = message_locator.all()
                                     window_bubbles = latest_bubbles[-20:]
-                                target_msg = group_messages[-1]
+                                target_msg = last_candidate_msg
                                 target_scan_uid = target_msg.get("_scan_uid") or ""
                                 target_norm_text = _normalize_message_text(target_msg.get("raw_text", ""))
                                 anchor_pos = None
@@ -1300,6 +1662,7 @@ class ZaloCollector:
                             parsed_times = [
                                 m.get("_msg_time") or parse_zalo_message_time(m.get("raw_text", ""), reference_dt=chat_ref_dt)
                                 for m in group_messages
+                                if not m.get("_is_cutoff_skip")
                             ]
                             new_ts = max((t for t in parsed_times if t is not None), default=None)
                             if new_ts is not None:

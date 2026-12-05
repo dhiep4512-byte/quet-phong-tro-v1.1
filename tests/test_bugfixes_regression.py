@@ -173,6 +173,8 @@ class BugfixRegressionTests(unittest.TestCase):
 
             @property
             def first(self):
+                if self.sel.startswith("[data-zalo-scan-uid=") and self.items:
+                    return self.items[0]
                 return self
 
             def count(self):
@@ -182,10 +184,11 @@ class BugfixRegressionTests(unittest.TestCase):
                 return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
 
             def all(self):
+                items = self.items() if callable(self.items) else self.items
                 if self.sel.startswith("exact:"):
                     return [self]
                 if self.sel.startswith(".message-view"):
-                    return self.items
+                    return items
                 return []
 
             def evaluate(self, *args, **kwargs):
@@ -431,6 +434,8 @@ class BugfixRegressionTests(unittest.TestCase):
 
             @property
             def first(self):
+                if self.sel.startswith("[data-zalo-scan-uid=") and self.items:
+                    return self.items[0]
                 return self
 
             def count(self):
@@ -440,10 +445,11 @@ class BugfixRegressionTests(unittest.TestCase):
                 return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
 
             def all(self):
+                items = self.items() if callable(self.items) else self.items
                 if self.sel.startswith("exact:"):
                     return [self]
                 if self.sel.startswith(".message-view"):
-                    return self.items
+                    return items
                 return []
 
             def evaluate(self, *args, **kwargs):
@@ -551,6 +557,726 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertIn("NH2469", room_msgs[0]["raw_text"])
         # Ảnh của NH2470 tuyệt đối không được ghép nhầm vào NH2469
         self.assertEqual(room_msgs[0]["images"], [])
+
+    def test_grouped_duplicate_hashes_without_dom_time_do_not_stop_scan_early(self):
+        """Bug 1 (Nguyên nhân 1): 3 tin cuối trùng hash nhưng không có domTime (tin gộp)
+        và có since_timestamp thì KHÔNG được đặt scroll_attempts = 0 và dừng cuộn."""
+        now_vn = datetime.now(VIETNAM_TIMEZONE)
+        since_time = now_vn - timedelta(hours=3)
+        t_new = now_vn - timedelta(minutes=20)
+        dom_t_new = t_new.strftime("%H:%M")
+        group = "NGUỒN PHÒNG NV HOME"
+
+        dup_texts = [
+            f"Mã NVH10{i}\n🏠 Địa chỉ: Ngõ {10 + i} Cầu Giấy\n💰 Giá 4tr{i}"
+            for i in range(3)
+        ]
+        new_text = f"Mã NVH200\n🏠 Địa chỉ: Ngõ 99 Xuân Thủy\n💰 Giá 5tr5\n{dom_t_new}"
+        existing = {compute_hash(t, group) for t in dup_texts}
+
+        class FakeLoc:
+            def __init__(self, sel, items):
+                self.sel = sel
+                self.items = items
+
+            @property
+            def first(self):
+                if self.sel.startswith("[data-zalo-scan-uid=") and self.items:
+                    return self.items[0]
+                return self
+
+            def count(self):
+                return 1 if self.sel == "#contact-search-input" else 0
+
+            def is_visible(self):
+                return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
+
+            def all(self):
+                items = self.items() if callable(self.items) else self.items
+                if self.sel.startswith("exact:"):
+                    return [self]
+                if self.sel.startswith(".message-view"):
+                    return items
+                return []
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+            def click(self, **kwargs):
+                return None
+
+            def fill(self, *args, **kwargs):
+                return None
+
+        class GroupedBubble:
+            def __init__(self, text, suid):
+                self._text = text
+                self._suid = suid
+
+            def inner_text(self, **kwargs):
+                return self._text
+
+            def evaluate(self, script, *args, **kwargs):
+                # Giả lập bubble gộp: không có domTime trong DOM
+                return ""
+
+            def scroll_into_view_if_needed(self, **kwargs):
+                return None
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+        dup_bubbles = [GroupedBubble(t, f"d{i}") for i, t in enumerate(dup_texts)]
+        new_bubble = GroupedBubble(new_text, "n1")
+
+        class ScrollPage:
+            def __init__(self):
+                self.step = 0
+                self.keyboard = MagicMock()
+                self.request = MagicMock()
+                self.mouse = MagicMock()
+
+            def goto(self, *args, **kwargs):
+                return None
+
+            def wait_for_timeout(self, ms):
+                return None
+
+            def evaluate(self, script, arg=None):
+                if isinstance(arg, str) and arg.startswith(".message-view"):
+                    # Lần 0 ở đáy chỉ thấy 3 tin trùng hash; cuộn lên lần 1 thấy tin mới NVH200
+                    bubbles = dup_bubbles if self.step == 0 else [new_bubble] + dup_bubbles
+                    return [
+                        {
+                            "skip": False,
+                            "uid": b._suid,
+                            "scanUid": b._suid,
+                            "dateLabel": "18/11/2026" if b.uid == "b3" else "",
+                            "nextDateLabel": "",
+                            "sender": "Sale NV",
+                            "domTime": "" if b in dup_bubbles else dom_t_new,
+                            "imgSrcs": [],
+                            "rawText": b._text,
+                            "nonQuoteText": b._text,
+                            "hasExpandBtn": False,
+                            "hasMedia": False,
+                            "allImgsReady": True,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                        }
+                        for b in bubbles
+                    ]
+                if "anchorTop" in script:
+                    self.step += 1
+                    return {"before": 1000, "after": 600, "step": 400}
+                return None
+
+            def locator(self, sel):
+                if sel.startswith(".message-view"):
+                    return FakeLoc(sel, lambda: dup_bubbles if self.step == 0 else [new_bubble] + dup_bubbles)
+                return FakeLoc(sel, [])
+
+            def get_by_text(self, text, exact=False):
+                return FakeLoc(f"exact:{text}", dup_bubbles)
+
+            def screenshot(self, **kwargs):
+                return None
+
+        page = ScrollPage()
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=existing
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=since_time
+        ), patch.object(
+            ZaloCollector, "_save_message_images", return_value=([], [])
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages([group])
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(len(room_msgs), 1)
+        self.assertIn("NVH200", room_msgs[0]["raw_text"])
+
+    def test_daytime_messages_without_date_label_do_not_roll_back_one_day(self):
+        """Bug 1 (Nguyên nhân 2): Tin ban ngày không có dateLabel không được bị running_ref_dt=00:00
+        hoặc chênh giờ làm trừ nhầm 1 ngày rồi dừng cuộn sớm trước since_cutoff."""
+        since_time = datetime(2026, 11, 18, 9, 0, tzinfo=VIETNAM_TIMEZONE)
+        t1, t2, t3 = "10:15", "12:45", "15:10"
+
+        class FakeLoc:
+            def __init__(self, sel, items):
+                self.sel = sel
+                self.items = items
+
+            @property
+            def first(self):
+                if self.sel.startswith("[data-zalo-scan-uid=") and self.items:
+                    return self.items[0]
+                return self
+
+            def count(self):
+                return 1 if self.sel == "#contact-search-input" else 0
+
+            def is_visible(self):
+                return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
+
+            def all(self):
+                items = self.items() if callable(self.items) else self.items
+                if self.sel.startswith("exact:"):
+                    return [self]
+                if self.sel.startswith(".message-view"):
+                    return items
+                return []
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+            def click(self, **kwargs):
+                return None
+
+            def fill(self, *args, **kwargs):
+                return None
+
+        class TimeBubble:
+            def __init__(self, uid, text, dom_t):
+                self.uid = uid
+                self.text = text
+                self.dom_t = dom_t
+
+            def inner_text(self, **kwargs):
+                return self.text
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def scroll_into_view_if_needed(self, **kwargs):
+                return None
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+        bubbles = [
+            TimeBubble("b1", "Mã NH301\n🏠 Địa chỉ: Ngõ 10 Cầu Giấy\n💰 Giá 4tr1", t1),
+            TimeBubble("b2", "Mã NH302\n🏠 Địa chỉ: Ngõ 20 Cầu Giấy\n💰 Giá 4tr2", t2),
+            TimeBubble("b3", "Mã NH303\n🏠 Địa chỉ: Ngõ 30 Cầu Giấy\n💰 Giá 4tr3", t3),
+        ]
+
+        class SameDayPage:
+            def __init__(self):
+                self.keyboard = MagicMock()
+                self.request = MagicMock()
+                self.mouse = MagicMock()
+
+            def goto(self, *args, **kwargs):
+                return None
+
+            def wait_for_timeout(self, ms):
+                return None
+
+            def evaluate(self, script, arg=None):
+                if isinstance(arg, str) and arg.startswith(".message-view"):
+                    return [
+                        {
+                            "skip": False,
+                            "uid": b.uid,
+                            "scanUid": b.uid,
+                            "dateLabel": "18/11/2026" if b.uid == "b3" else "",
+                            "nextDateLabel": "",
+                            "sender": "Sale A",
+                            "domTime": b.dom_t,
+                            "imgSrcs": [],
+                            "rawText": b.text,
+                            "nonQuoteText": b.text,
+                            "hasExpandBtn": False,
+                            "hasMedia": False,
+                            "allImgsReady": True,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                        }
+                        for b in bubbles
+                    ]
+                return None
+
+            def locator(self, sel):
+                if sel.startswith(".message-view"):
+                    return FakeLoc(sel, bubbles)
+                return FakeLoc(sel, [])
+
+            def get_by_text(self, text, exact=False):
+                return FakeLoc(f"exact:{text}", bubbles)
+
+            def screenshot(self, **kwargs):
+                return None
+
+        page = SameDayPage()
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=set()
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=since_time
+        ), patch.object(
+            ZaloCollector, "_save_message_images", return_value=([], [])
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages(["NEW HOMES 03 🏡"])
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(len(room_msgs), 3)
+
+    def test_plus_overlay_opens_photo_viewer_even_when_six_images_already_visible(self):
+        """Bug 4 (Nguyên nhân 2): Bubble đã có 6 ảnh sẵn nhưng vẫn có +N overlay phải mở Photo Viewer lấy tiếp ảnh ẩn."""
+        class FakeLoc:
+            def __init__(self, sel, items=None, click_cb=None):
+                self.sel = sel
+                self.items = items or []
+                self.click_cb = click_cb
+
+            @property
+            def first(self):
+                if self.sel.startswith("[data-zalo-scan-uid=") and self.items:
+                    return self.items[0]
+                return self
+
+            def count(self):
+                if self.sel in ("#contact-search-input", ".photo-viewer, [class*='image-viewer'], .image-show", "img"):
+                    return 1
+                if self.sel.startswith("[data-zalo-scan-uid="):
+                    return len(self.items)
+                return 0
+
+            def is_visible(self):
+                return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
+
+            def all(self):
+                items = self.items() if callable(self.items) else self.items
+                if self.sel.startswith("exact:"):
+                    return [self]
+                if self.sel.startswith(".message-view"):
+                    return items
+                return []
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                return FakeLoc(sel, self.items, click_cb=self.click_cb)
+
+            def click(self, **kwargs):
+                if self.click_cb:
+                    self.click_cb()
+                return None
+
+            def fill(self, *args, **kwargs):
+                return None
+
+        class ViewerRoot:
+            def __init__(self):
+                self.slide = 0
+
+            def count(self):
+                return 1
+
+            def evaluate(self, script, *args, **kwargs):
+                return f"https://zalo.example/slide_{self.slide}.jpg"
+
+        viewer_root = ViewerRoot()
+
+        class AlbumBubble:
+            def __init__(self):
+                self.text = "Mã NH999\n🏠 Địa chỉ: Ngõ 88 Cầu Giấy\n💰 Giá 5tr"
+
+            def count(self):
+                return 1
+
+            def inner_text(self, **kwargs):
+                return self.text
+
+            def evaluate(self, script, *args, **kwargs):
+                return True
+
+            def scroll_into_view_if_needed(self, **kwargs):
+                return None
+
+            def locator(self, sel):
+                if sel == "img":
+                    return FakeLoc("img", [self], click_cb=lambda: None)
+                if sel.startswith("[data-zalo-scan-uid="):
+                    return FakeLoc(sel, [self])
+                return FakeLoc(sel, [])
+
+        album_bubble = AlbumBubble()
+
+        class ViewerPage:
+            def __init__(self):
+                self.keyboard = MagicMock()
+                self.keyboard.press.side_effect = self._on_key
+                self.request = MagicMock()
+                self.mouse = MagicMock()
+
+            def _on_key(self, key):
+                if key == "ArrowRight":
+                    viewer_root.slide += 1
+
+            def goto(self, *args, **kwargs):
+                return None
+
+            def wait_for_timeout(self, ms):
+                return None
+
+            def wait_for_selector(self, *args, **kwargs):
+                return None
+
+            def evaluate(self, script, arg=None):
+                if isinstance(arg, str) and arg.startswith(".message-view"):
+                    return [
+                        {
+                            "skip": False,
+                            "uid": "alb1",
+                            "scanUid": "alb1",
+                            "dateLabel": "",
+                            "nextDateLabel": "",
+                            "sender": "Sale A",
+                            "domTime": "",
+                            "imgSrcs": [f"https://zalo.example/init_{i}.jpg" for i in range(6)],
+                            "rawText": album_bubble.text,
+                            "nonQuoteText": album_bubble.text,
+                            "hasExpandBtn": False,
+                            "hasMedia": True,
+                            "allImgsReady": True,
+                            "hasSticker": False,
+                            "hasPlusOverlay": True,
+                        }
+                    ]
+                return None
+
+            def locator(self, sel):
+                if sel.startswith(".message-view"):
+                    return FakeLoc(sel, [album_bubble])
+                if sel.startswith("[data-zalo-scan-uid="):
+                    return FakeLoc(sel, [album_bubble])
+                if "photo-viewer" in sel:
+                    class VRWrap:
+                        first = viewer_root
+                    return VRWrap()
+                return FakeLoc(sel, [])
+
+            def get_by_text(self, text, exact=False):
+                return FakeLoc(f"exact:{text}", [album_bubble])
+
+            def screenshot(self, **kwargs):
+                return None
+
+        page = ViewerPage()
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        initial_six = [{"url": f"https://zalo.example/init_{i}.jpg", "path": f"init_{i}.jpg"} for i in range(6)]
+
+        def fake_save(req, target, *args, **kwargs):
+            if target is viewer_root:
+                idx = viewer_root.slide
+                return ([{"url": f"https://zalo.example/slide_{idx}.jpg", "path": f"slide_{idx}.jpg"}], [])
+            if kwargs.get("include_context"):
+                return ([], [])
+            return (list(initial_six), [])
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=set()
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=None
+        ), patch.object(ZaloCollector, "_save_message_images", side_effect=fake_save):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages(["NEW HOMES 03 🏡"])
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(len(room_msgs), 1)
+        self.assertGreater(len(room_msgs[0]["images"]), 6)
+
+    def test_preceding_page_images_inherit_next_room_sender_not_previous_room(self):
+        """Bug 4 (Nguyên nhân 3): Nhóm PRECEDING_IMAGE_GROUPS (STAR HOMES 3) phải kế thừa sender từ bài đăng phía dưới."""
+        room1 = {
+            "raw_text": "Mã ST100\nĐịa chỉ: Ngõ 10 Xuân Thủy\nGiá 4tr",
+            "sender": "Sale A",
+            "images": [],
+            "_bubble_index": 0,
+        }
+        room2 = {
+            "raw_text": "Mã ST101\nĐịa chỉ: Ngõ 20 Cầu Giấy\nGiá 5tr",
+            "sender": "Sale B",
+            "images": [],
+            "_bubble_index": 2,
+        }
+        bubble_records = [
+            {"bubble_index": 0, "bubble_key": "id:r1", "raw_text": room1["raw_text"], "sender": "Sale A", "is_text_candidate": True},
+            {"bubble_index": 1, "bubble_key": "id:p2", "raw_text": "HD", "sender": "Thành viên nhóm", "is_text_candidate": False},
+            {"bubble_index": 2, "bubble_key": "id:r2", "raw_text": room2["raw_text"], "sender": "Sale B", "is_text_candidate": True},
+        ]
+        page_images = [
+            {"url": "https://zalo.example/st101.jpg", "path": "st101.jpg", "source_text": "HD", "source_bubble_key": "id:p2"}
+        ]
+        unmatched = _pair_page_images_with_messages(
+            "STAR HOMES 3 - NGUỒN HÀNG",
+            page_images,
+            bubble_records,
+            [room1, room2],
+        )
+        self.assertEqual(unmatched, [])
+        self.assertEqual(room1["images"], [])
+        self.assertEqual([i["path"] for i in room2["images"]], ["st101.jpg"])
+
+    def test_margot_realty_sticker_and_short_boundary_block_cross_room_bleed(self):
+        """Bug 5: ID 2668 (MARGOT REALTY - NGUỒN PHÒNG) không được hút ảnh phòng kế bên qua sticker hoặc boundary ngắn."""
+        messages = [
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Sale M",
+                "raw_text": "Mã M24\n🌷 30% HĐ 12TH\n🏠 Địa chỉ: số 62B Đình Thôn\n💳 Giá: 6tr (P402)",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Sale M",
+                "raw_text": "HD",
+                "images": [{"url": f"https://zalo.example/m24_{i}.jpg", "path": f"m24_{i}.jpg"} for i in range(4)],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "_is_boundary_only": True,
+                "_is_sticker_separator": True,
+                "raw_text": "",
+                "sender": "Sale M",
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Sale M",
+                "raw_text": "HD",
+                "images": [{"url": f"https://zalo.example/other_{i}.jpg", "path": f"other_{i}.jpg"} for i in range(8)],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+        ]
+        paired, unmatched = _prepare_group_messages("MARGOT REALTY - NGUỒN PHÒNG", messages)
+        self.assertEqual(len(paired), 1)
+        self.assertEqual(len(paired[0]["images"]), 4)
+        self.assertEqual(len(unmatched), 1)
+        self.assertEqual(len(unmatched[0]["images"]), 8)
+
+        # Kiểm tra cả target_for_bubble_index khi có boundary ngắn < 25 ký tự ở giữa
+        room_m24 = {
+            "raw_text": "Mã M24\n🏠 Địa chỉ: số 62B Đình Thôn\n💳 Giá: 6tr",
+            "sender": "Sale M",
+            "images": [{"path": "m24_0.jpg"}],
+            "_bubble_index": 0,
+        }
+        bubble_records = [
+            {"bubble_index": 0, "bubble_key": "id:m0", "raw_text": room_m24["raw_text"], "sender": "Sale M", "is_text_candidate": True},
+            {"bubble_index": 1, "bubble_key": "id:b1", "raw_text": "P302 - Hết phòng", "sender": "Sale M", "is_text_candidate": False, "is_boundary_only": True},
+            {"bubble_index": 2, "bubble_key": "id:p2", "raw_text": "HD", "sender": "Sale M", "is_text_candidate": False},
+        ]
+        unmatched_page = _pair_page_images_with_messages(
+            "MARGOT REALTY - NGUỒN PHÒNG",
+            [{"url": "https://zalo.example/other.jpg", "path": "other.jpg", "source_text": "HD", "source_bubble_key": "id:p2"}],
+            bubble_records,
+            [room_m24],
+        )
+        self.assertEqual(len(room_m24["images"]), 1)
+        self.assertEqual([i["path"] for i in unmatched_page], ["other.jpg"])
+
+    def test_bottom_stabilization_waits_for_delayed_bottom_bubble_and_scroll_does_not_double_wheel(self):
+        """Bug 2 & Bug 3: Chờ đáy DOM ổn định để không sót tin đáy, và không gọi thêm mouse.wheel khi scrollTop đã dịch chuyển."""
+        class FakeLoc:
+            def __init__(self, sel, items=None):
+                self.sel = sel
+                self.items = items or []
+
+            @property
+            def first(self):
+                return self
+
+            def count(self):
+                return 1 if self.sel == "#contact-search-input" else 0
+
+            def is_visible(self):
+                return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
+
+            def all(self):
+                items = self.items() if callable(self.items) else self.items
+                if self.sel.startswith("exact:"):
+                    return [self]
+                if self.sel.startswith(".message-view"):
+                    return items
+                return []
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+            def click(self, **kwargs):
+                return None
+
+            def fill(self, *args, **kwargs):
+                return None
+
+        class SimpleBubble:
+            def __init__(self, uid, text):
+                self.uid = uid
+                self.text = text
+
+            def inner_text(self, **kwargs):
+                return self.text
+
+            def evaluate(self, *args, **kwargs):
+                return ""
+
+            def scroll_into_view_if_needed(self, **kwargs):
+                return None
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+        b_top = SimpleBubble("t1", "Mã ST1\n🏠 Địa chỉ: Ngõ 10 Cầu Giấy\n💰 Giá 4tr")
+        b_bottom = SimpleBubble("t2", "Mã ST2\n🏠 Địa chỉ: Ngõ 20 Cầu Giấy\n💰 Giá 5tr")
+
+        class StabilizePage:
+            def __init__(self):
+                self.bottom_checks = 0
+                self.scrolled_up = False
+                self.keyboard = MagicMock()
+                self.request = MagicMock()
+                self.mouse = MagicMock()
+
+            def goto(self, *args, **kwargs):
+                return None
+
+            def wait_for_timeout(self, ms):
+                return None
+
+            def evaluate(self, script, arg=None):
+                if "lastText" in script:
+                    self.bottom_checks += 1
+                    # Nhịp 1 chưa render b_bottom; nhịp 2 và 3 mới render đủ b_bottom
+                    if self.bottom_checks == 1:
+                        return {"scrollTop": 400, "scrollHeight": 1000, "clientHeight": 600, "bubbleCount": 1, "lastText": "old"}
+                    return {"scrollTop": 600, "scrollHeight": 1200, "clientHeight": 600, "bubbleCount": 2, "lastText": b_bottom.text}
+                if "anchorTop" in script:
+                    self.scrolled_up = True
+                    return {"before": 600, "after": 240, "step": 360}
+                if isinstance(arg, str) and arg.startswith(".message-view"):
+                    bubbles = [b_bottom] if not self.scrolled_up else [b_top, b_bottom]
+                    return [
+                        {
+                            "skip": False,
+                            "uid": b.uid,
+                            "scanUid": b.uid,
+                            "dateLabel": "",
+                            "nextDateLabel": "",
+                            "sender": "Sale S",
+                            "domTime": "",
+                            "imgSrcs": [],
+                            "rawText": b.text,
+                            "nonQuoteText": b.text,
+                            "hasExpandBtn": False,
+                            "hasMedia": False,
+                            "allImgsReady": True,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                        }
+                        for b in bubbles
+                    ]
+                return None
+
+            def locator(self, sel):
+                if sel.startswith(".message-view"):
+                    return FakeLoc(sel, lambda: [b_bottom] if not self.scrolled_up else [b_top, b_bottom])
+                return FakeLoc(sel, [])
+
+            def get_by_text(self, text, exact=False):
+                return FakeLoc(f"exact:{text}", [b_bottom])
+
+            def screenshot(self, **kwargs):
+                return None
+
+        page = StabilizePage()
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=set()
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=None
+        ), patch.object(ZaloCollector, "_save_message_images", return_value=([], [])):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages(["STAR HOMES 3 - NGUỒN HÀNG"])
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertGreaterEqual(page.bottom_checks, 3)
+        self.assertEqual(len(room_msgs), 2)
+        # Khi scrollTop đã dịch chuyển thành công qua JS, không gọi thêm page.mouse.wheel
+        page.mouse.wheel.assert_not_called()
 
 
 if __name__ == "__main__":
