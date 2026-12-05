@@ -226,9 +226,39 @@ with tab1:
                 value=False,
                 help="Bỏ qua mốc thời gian lần quét trước và quét lại toàn bộ tin nhắn."
             )
-        if last_scan_time:
-            with st.expander("⚙️ Tùy chọn mốc thời gian quét"):
-                if st.button("🗑️ Đặt lại mốc quét (Quét lại từ đầu)"):
+        with st.expander("⚙️ Tùy chọn mốc thời gian quét"):
+            default_dt = last_scan_time or datetime.now(VIETNAM_TIMEZONE)
+            col_date, col_time = st.columns(2)
+            with col_date:
+                picked_date = st.date_input(
+                    "Chọn ngày/tháng/năm",
+                    value=default_dt.date(),
+                    format="DD/MM/YYYY",
+                    key="custom_scan_date",
+                )
+            with col_time:
+                picked_time = st.time_input(
+                    "Chọn giờ/phút",
+                    value=default_dt.time().replace(second=0, microsecond=0),
+                    step=60,
+                    key="custom_scan_time",
+                )
+            col_save, col_clear = st.columns(2)
+            with col_save:
+                if st.button("💾 Đặt mốc quét theo thời gian đã chọn"):
+                    custom_dt = datetime.combine(picked_date, picked_time).replace(
+                        tzinfo=VIETNAM_TIMEZONE
+                    )
+                    set_last_scan_time("__global__", custom_dt)
+                    for g in config.get("zalo_target_groups", []):
+                        set_last_scan_time(g, custom_dt)
+                    st.success(
+                        f"Đã đặt mốc thời gian quét thành `{format_vietnam_datetime(custom_dt.isoformat())}`!"
+                    )
+                    time.sleep(1)
+                    st.rerun()
+            with col_clear:
+                if last_scan_time and st.button("🗑️ Xóa mốc quét (Quét lại từ đầu)"):
                     clear_last_scan_time()
                     st.success("Đã xóa mốc thời gian quét! Lần quét tiếp theo sẽ bắt đầu lại từ đầu.")
                     time.sleep(1)
