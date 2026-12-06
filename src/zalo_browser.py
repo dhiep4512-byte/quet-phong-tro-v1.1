@@ -103,7 +103,6 @@ def launch_zalo_login() -> Dict[str, Any]:
                     if page.is_closed():
                         break
 
-                    dismiss_popups(page)
                     try:
                         is_inside_chat = (
                             page.locator("#contact-search-input").count() > 0 or
@@ -119,12 +118,21 @@ def launch_zalo_login() -> Dict[str, Any]:
                             is_logged_in = True
                             _safe_print(
                                 "Đã phát hiện vào màn hình chat Zalo! "
-                                "Đợi 5 giây để lưu phiên..."
+                                "Giữ trình duyệt mở để bạn đồng bộ tin nhắn lần đầu; hãy tự đóng cửa sổ trình duyệt sau khi đồng bộ xong."
                             )
-                            time.sleep(5)
                             break
                     except Exception:
                         continue
+
+                # Giữ trình duyệt mở tối đa 10 phút để người dùng xác nhận và chờ Zalo Web đồng bộ tin nhắn xong
+                if is_logged_in:
+                    for _ in range(300):
+                        try:
+                            if page.is_closed() or len(browser.pages) == 0:
+                                break
+                        except Exception:
+                            break
+                        time.sleep(2)
             finally:
                 browser.close()
 
