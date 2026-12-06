@@ -1,0 +1,30 @@
+{
+  "google_sheets_mode": "webhook",
+  "google_sheets_webhook_url": "",
+  "google_sheets_webhook_token": "",
+  "google_sheets_spreadsheet_id": "",
+  "google_sheets_sheet_name": "DanhSachPhongTro",
+  "facebook_enabled": true,
+  "facebook_page_id": "",
+  "facebook_access_token": "",
+  "threads_enabled": true,
+  "threads_user_id": "",
+  "threads_access_token": "",
+  "zalo_headless": false,
+  "zalo_target_groups": [
+    "STAR HOMES 3 - NGUỒN HÀNG",
+    "Nguồn hàng 3m home (04)",
+    "NGUỒN HÀNG - LAN GẤU HOME",
+    "NEW HOMES 03 🏡",
+    "333 HOUSING- TỔNG KHO PHÒNG TRỌ HN",
+    "NGUỒN PHÒNG NV HOME",
+    "NGUỒN TRỌ 333LAND",
+    "NGUỒN PHÒNG - CTV - TH HOMES",
+    "MARGOT REALTY - NGUỒN PHÒNG"
+  ],
+  "zalo_preceding_image_groups": [],
+  "max_images_per_room": 12,
+  "scrape_interval_minutes": 15,
+  "auto_publish": false,
+  "contact_phone_override": ""
+}

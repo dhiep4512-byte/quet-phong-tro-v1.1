@@ -7,3 +7,5 @@ venv/
 .env
 .env.*
 !.env.example
+
+!data/config.json
