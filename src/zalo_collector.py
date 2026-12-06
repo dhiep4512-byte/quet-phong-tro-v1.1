@@ -489,6 +489,8 @@ class ZaloCollector:
                         older_timed_streak = 0
                         active_date_label_dt = None
                         cutoff_checked_keys = set()
+                        consecutive_existing_in_scroll = 0
+                        existing_checked_keys = set()
                         running_ref_dt = chat_ref_dt
                         last_seen_b_time = None
                         prev_step_keys = set()
@@ -841,6 +843,19 @@ class ZaloCollector:
                                         elif b_time is not None and bool(dom_time_str) and bubble_key not in seen_bubble_keys and bubble_key not in cutoff_checked_keys:
                                             cutoff_checked_keys.add(bubble_key)
                                             older_timed_streak = 0
+
+                                    if existing_hashes and bubble_key not in seen_bubble_keys and bubble_key not in existing_checked_keys:
+                                        existing_checked_keys.add(bubble_key)
+                                        chk_txt = pre_text.strip()
+                                        if len(chk_txt) >= 15 and not is_ignorable_message(chk_txt) and not _is_image_attachment_metadata(chk_txt):
+                                            if compute_hash(chk_txt, group_name) in existing_hashes:
+                                                consecutive_existing_in_scroll += 1
+                                                if consecutive_existing_in_scroll >= 5:
+                                                    _safe_print(f"[Zalo] Nhóm '{group_name}': Gặp {consecutive_existing_in_scroll} tin nhắn liên tiếp đã quét ở lần trước, dừng cuộn.")
+                                                    reached_since_time = True
+                                                    break
+                                            else:
+                                                consecutive_existing_in_scroll = 0
 
                                     if bubble_key in seen_bubble_keys:
                                         continue
