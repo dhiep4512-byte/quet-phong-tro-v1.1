@@ -279,9 +279,7 @@ with tab1:
             }
             deferred_image_messages = []
             deferred_unmatched_messages = []
-            defer_images_until_scan_complete = not config.get(
-                "auto_publish", False
-            )
+            defer_images_until_scan_complete = False
             # Tạo một session mới để theo dõi lần quét này
             current_scan_session_id = create_scan_session(
                 label=scan_started_at.strftime("%d/%m/%Y %H:%M:%S")
@@ -418,7 +416,7 @@ with tab1:
                         on_progress=update_scan_progress,
                         on_unmatched_images=defer_unmatched_images,
                         skip_existing=not force_rescan,
-                        since_timestamp=since_time,
+                        since_timestamp=None,
                     )
                     # Chỉ cập nhật mốc thời gian ấn nút quét cho các nhóm không có lỗi và chưa được cập nhật mốc tin mới nhất
                     failed_groups = {
@@ -427,11 +425,15 @@ with tab1:
                         if m.get("processing_error") or m.get("retry_error")
                     }
                     groups_with_msgs = {m.get("group_name") for m in msgs if m.get("raw_text")}
-                    if not failed_groups and len(msgs) == 0:
-                        set_last_scan_time("__global__", scan_started_at)
                     for g in groups:
                         if g not in failed_groups and g not in groups_with_msgs:
                             set_last_scan_time(g, scan_started_at)
+                    if not failed_groups:
+                        group_times = [t for g in groups if (t := get_last_scan_time(g)) is not None]
+                        if len(msgs) == 0 or not group_times:
+                            set_last_scan_time("__global__", scan_started_at)
+                        else:
+                            set_last_scan_time("__global__", min(group_times))
 
                     # L\u01b0u th\u1ed1ng k\u00ea l\u1ea7n qu\u00e9t
                     update_scan_session(

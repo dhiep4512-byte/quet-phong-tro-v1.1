@@ -233,12 +233,13 @@ def _is_image_attachment_metadata(raw_text: str) -> bool:
 
 
 def _is_chat_page_transcript(raw_text: str) -> bool:
+    raw_str = str(raw_text or "").replace("\xa0", " ")
     lines = [
         line.strip().casefold()
-        for line in str(raw_text or "").replace("\xa0", " ").splitlines()
+        for line in raw_str.splitlines()
         if line.strip()
     ]
-    if not lines or lines[0] != "tin nhắn":
+    if not lines:
         return False
 
     marker_count = 0
@@ -252,7 +253,16 @@ def _is_chat_page_transcript(raw_text: str) -> bool:
         elif re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", line):
             marker_count += 1
 
-    return marker_count >= 3
+    if lines[0] == "tin nhắn":
+        return marker_count >= 3
+
+    if lines[0].startswith("ghi chú"):
+        multi_codes = len(re.findall(r"(?im)^[ \t]*(?:mã|ma)\s*[:\-]?\s*[a-z0-9_/.-]+", raw_str)) >= 2
+        multi_addrs = len(re.findall(r"(?im)^[ \t]*.*?(?:địa\s*chỉ|dia\s*chi)\s*:", raw_str)) >= 2
+        if marker_count >= 2 or multi_codes or multi_addrs:
+            return True
+
+    return False
 
 
 def _click_exact_group(page, group_name: str, max_attempts: int = 8) -> None:
@@ -521,22 +531,25 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
         if "bảng giá" not in target_first_line:
             return True
 
-    # 2. Mở đầu bài đăng phòng trọ mới với các biểu tượng hoặc tiêu đề đặc trưng
-    new_post_indicators = [
-        r"^(?:💰|🏡|🏠|🎯|📍|🏢|🏬|🌹|🌷|🌺|✨|\ud83c\udf39)\s*(?:phòng|căn\s*hộ|studio|ccmn|khu|\d+\s*%|mã|địa\s*chỉ|tưng\s*bừng|chỉ\s*còn|còn\s*duy\s*nhất)",
-        r"^(?:mã|ma)\s*[:\-]?\s*[a-z0-9_\-]+",
-        r"^(?:💳\s*giá|✧\s*phòng|📍\s*địa\s*chỉ|🏠\s*địa\s*chỉ)\s*:",
-        r"^(?:tưng\s*bừng\s*khai\s*trương|khai\s*trương\s*toà\s*nhà|chỉ\s*còn\s*duy\s*nhất|còn\s*duy\s*nhất\s*\d*\s*phòng)",
-    ]
-    for pattern in new_post_indicators:
-        if re.search(pattern, norm_text):
-            return True
-
-    # 3. Mã tin khác nhau (ví dụ Ts496 vs Ts975, NVH389 vs NVH401)
+    # 2. Mã tin (ví dụ Ts496 vs Ts975, NVH389 vs NVH401)
     codes_msg = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_text))
     codes_target = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_target))
-    if codes_msg and codes_target and not (codes_msg & codes_target):
+    same_listing_code = bool(codes_msg and codes_target and (codes_msg & codes_target))
+    if codes_msg and codes_target and not same_listing_code:
         return True
+
+    # 3. Mở đầu bài đăng phòng trọ mới với các biểu tượng hoặc tiêu đề đặc trưng
+    # (bỏ qua nếu caption ảnh nhắc lại đúng mã phòng đang gom)
+    if not same_listing_code:
+        new_post_indicators = [
+            r"^(?:💰|🏡|🏠|🎯|📍|🏢|🏬|🌹|🌷|🌺|✨|\ud83c\udf39)\s*(?:phòng|căn\s*hộ|studio|ccmn|khu|\d+\s*%|mã|địa\s*chỉ|tưng\s*bừng|chỉ\s*còn|còn\s*duy\s*nhất)",
+            r"^(?:mã|ma)\s*[:\-]?\s*[a-z0-9_\-]+",
+            r"^(?:💳\s*giá|✧\s*phòng|📍\s*địa\s*chỉ|🏠\s*địa\s*chỉ)\s*:",
+            r"^(?:tưng\s*bừng\s*khai\s*trương|khai\s*trương\s*toà\s*nhà|chỉ\s*còn\s*duy\s*nhất|còn\s*duy\s*nhất\s*\d*\s*phòng)",
+        ]
+        for pattern in new_post_indicators:
+            if re.search(pattern, norm_text):
+                return True
 
     # 4. So sánh địa chỉ / tên ngõ / tên đường chi tiết
     def _extract_locations(t_str: str) -> set:
@@ -586,6 +599,7 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
 def _attach_preceding_images(
     messages: List[Dict[str, Any]],
 ) -> tuple:
+    max_images = _get_max_images_per_room()
     pending_messages = []
     paired_messages = []
     unmatched_messages = []
@@ -657,7 +671,7 @@ def _attach_preceding_images(
                 for image in pending.get("images", [])
             ]
             + message.get("images", []),
-            max_images=MAX_IMAGES_PER_ROOM,
+            max_images=max_images,
         )
         message["image_errors"] = [
             error
@@ -670,7 +684,7 @@ def _attach_preceding_images(
         pending_messages = []
         paired_messages.append(message)
     if pending_messages:
-        if paired_messages:
+        if paired_messages and len(paired_messages[-1].get("images", [])) == 0:
             last_target = paired_messages[-1]
             remaining_unmatched = []
             for pending in pending_messages:
@@ -684,7 +698,7 @@ def _attach_preceding_images(
                 ):
                     last_target["images"] = _dedupe_images(
                         last_target.get("images", []) + pending.get("images", []),
-                        max_images=MAX_IMAGES_PER_ROOM,
+                        max_images=max_images,
                     )
                     last_target["image_errors"] = list(dict.fromkeys(
                         last_target.get("image_errors", []) + pending.get("image_errors", [])
@@ -706,10 +720,12 @@ def _attach_following_images(
     messages: List[Dict[str, Any]],
     group_name: str = "",
 ) -> tuple:
+    max_images = _get_max_images_per_room()
     paired_messages = []
     unmatched_messages = []
     current_target = None
     previous_target = None
+    last_attached_time = None
     is_sticker_separator_group = bool(
         group_name and _is_group_in_set(group_name, STICKER_SEPARATOR_GROUPS)
     )
@@ -721,10 +737,12 @@ def _attach_following_images(
             ):
                 current_target = None
                 previous_target = None
+                last_attached_time = None
             continue
         if source_message.get("_is_boundary_only"):
             current_target = None
             previous_target = None
+            last_attached_time = None
             continue
         if source_message.get("_is_sender_marker"):
             if current_target is not None and (
@@ -733,6 +751,7 @@ def _attach_following_images(
             ):
                 current_target = None
                 previous_target = None
+                last_attached_time = None
             continue
         message = dict(source_message)
         message["images"] = list(source_message.get("images", []))
@@ -741,10 +760,22 @@ def _attach_following_images(
             previous_target = current_target
             paired_messages.append(message)
             current_target = paired_messages[-1]
+            last_attached_time = current_target.get("_msg_time")
         elif current_target is not None:
             raw_text = message.get("raw_text", "")
+            msg_t = message.get("_msg_time")
+            inter_bubble_ok = True
+            if (
+                len(current_target.get("images", [])) > 0
+                and not message.get("_grouped_with_prev")
+                and isinstance(last_attached_time, datetime)
+                and isinstance(msg_t, datetime)
+                and (msg_t - last_attached_time).total_seconds() > 300
+            ):
+                inter_bubble_ok = False
             compatible = (
-                not _is_different_listing_boundary(raw_text, current_target.get("raw_text", ""))
+                inter_bubble_ok
+                and not _is_different_listing_boundary(raw_text, current_target.get("raw_text", ""))
                 and _is_sender_compatible(current_target, message)
                 and _is_time_compatible(current_target, message, direction="following")
             )
@@ -752,6 +783,7 @@ def _attach_following_images(
                 # Gặp ranh giới bài viết/người gửi/thời điểm khác -> Đóng target ngay
                 current_target = None
                 previous_target = None
+                last_attached_time = None
                 if message.get("images") or message.get("image_errors"):
                     unmatched = _unmatched_image_message(
                         message.get("group_name", ""),
@@ -762,11 +794,13 @@ def _attach_following_images(
             else:
                 current_target["images"] = _dedupe_images(
                     current_target["images"] + message["images"],
-                    max_images=MAX_IMAGES_PER_ROOM,
+                    max_images=max_images,
                 )
                 current_target["image_errors"] = list(dict.fromkeys(
                     current_target["image_errors"] + message["image_errors"]
                 ))
+                if isinstance(msg_t, datetime):
+                    last_attached_time = msg_t
         elif message.get("images") or message.get("image_errors"):
             # Ảnh không có target hiện tại -> thử ghép vào bài phòng ngay trước đó
             # (trường hợp ảnh gửi xen kẽ giữa 2 bài đăng, thuộc bài trước)
@@ -781,7 +815,7 @@ def _attach_following_images(
             ):
                 previous_target["images"] = _dedupe_images(
                     previous_target["images"] + message["images"],
-                    max_images=MAX_IMAGES_PER_ROOM,
+                    max_images=max_images,
                 )
                 previous_target["image_errors"] = list(dict.fromkeys(
                     previous_target["image_errors"] + message["image_errors"]
@@ -807,6 +841,17 @@ def _is_group_in_set(group_name: str, group_set: set) -> bool:
         if norm == norm_target or norm_target in norm or norm in norm_target:
             return True
     return False
+
+
+def _canonical_sender_key(msg: Dict[str, Any]) -> str:
+    """Trả về khóa định danh duy nhất cho người gửi (ưu tiên sender_uid, sau đó tên hiển thị)."""
+    uid = _extract_sender_uid_token(msg)
+    if uid:
+        return uid
+    s = _normalize_message_text(msg.get("sender", ""))
+    if s not in {"", "thành viên nhóm", "zalo", "người dùng"}:
+        return f"name:{s}"
+    return ""
 
 
 def _propagate_grouped_senders(messages: List[Dict[str, Any]], is_preceding: bool = False) -> None:
@@ -844,6 +889,32 @@ def _propagate_grouped_senders(messages: List[Dict[str, Any]], is_preceding: boo
         if last_uid and not msg.get("_sender_uid") and cur_uid == last_uid:
             msg["_sender_uid"] = last_uid
 
+    if is_preceding and len(messages) > 1:
+        next_name = ""
+        next_uid = ""
+        next_grouped = False
+        for msg in reversed(messages):
+            if msg.get("_is_boundary_only") or msg.get("_is_sticker_separator"):
+                next_name = ""
+                next_uid = ""
+                next_grouped = False
+                continue
+            raw_s = str(msg.get("sender") or "").strip()
+            norm_s = _normalize_message_text(raw_s)
+            cur_uid = str(msg.get("_sender_uid") or msg.get("sender_uid") or "").strip()
+            if not cur_uid and norm_s.startswith("uid:"):
+                cur_uid = norm_s
+            has_explicit_name = norm_s not in generic and not norm_s.startswith("uid:")
+            if next_grouped and not cur_uid and norm_s in generic:
+                if next_name:
+                    msg["sender"] = next_name
+                if next_uid:
+                    msg["_sender_uid"] = next_uid
+            if has_explicit_name or cur_uid:
+                next_name = raw_s if has_explicit_name else ""
+                next_uid = cur_uid
+            next_grouped = bool(msg.get("_grouped_with_prev") or msg.get("grouped_with_prev"))
+
 
 def _prepare_group_messages(
     group_name: str,
@@ -851,10 +922,70 @@ def _prepare_group_messages(
 ) -> tuple:
     is_prec = _is_group_in_set(group_name, _get_effective_preceding_groups())
     _propagate_grouped_senders(messages, is_preceding=is_prec)
-    if is_prec:
-        return _attach_preceding_images(messages)
-    # Mọi nhóm khác mặc định dùng _attach_following_images (có hỗ trợ ghép cả trước lẫn sau)
-    return _attach_following_images(messages, group_name=group_name)
+    distinct_senders = {
+        _canonical_sender_key(m)
+        for m in messages
+        if _canonical_sender_key(m)
+    }
+    if len(distinct_senders) < 2:
+        if is_prec:
+            return _attach_preceding_images(messages)
+        return _attach_following_images(messages, group_name=group_name)
+
+    # Tách luồng tin theo từng người gửi (sender_uid) để tin nhắn của sale khác xen ngang không làm đứt cặp ảnh-phòng
+    streams: Dict[str, List[Dict[str, Any]]] = {k: [] for k in distinct_senders}
+    stream_order = list(distinct_senders)
+    annotated = []
+    for idx, m in enumerate(messages):
+        item = dict(m)
+        item["_orig_pos"] = idx
+        annotated.append(item)
+
+    last_known_key = ""
+    next_known_keys = [""] * len(annotated)
+    nk = ""
+    for idx in range(len(annotated) - 1, -1, -1):
+        sk = _canonical_sender_key(annotated[idx])
+        if sk:
+            nk = sk
+        next_known_keys[idx] = nk
+
+    for idx, item in enumerate(annotated):
+        skey = _canonical_sender_key(item)
+        if skey:
+            last_known_key = skey
+            streams[skey].append(item)
+        elif item.get("_is_boundary_only"):
+            for k in stream_order:
+                streams[k].append(dict(item))
+        else:
+            adj_key = next_known_keys[idx] if is_prec else last_known_key
+            if not adj_key:
+                adj_key = "__generic__"
+                if adj_key not in streams:
+                    streams[adj_key] = []
+                    stream_order.append(adj_key)
+            streams[adj_key].append(item)
+
+    all_paired = []
+    all_unmatched = []
+    for k in stream_order:
+        s_msgs = streams.get(k, [])
+        if not s_msgs:
+            continue
+        if is_prec:
+            paired, unmatched = _attach_preceding_images(s_msgs)
+        else:
+            paired, unmatched = _attach_following_images(s_msgs, group_name=group_name)
+        all_paired.extend(paired)
+        all_unmatched.extend(unmatched)
+
+    all_paired.sort(key=lambda m: m.get("_orig_pos", 0))
+    for m in all_paired:
+        m.pop("_orig_pos", None)
+    for m in all_unmatched:
+        m.pop("_orig_pos", None)
+    return all_paired, all_unmatched
 
 
 def _has_multiple_listing_addresses(raw_text: str) -> bool:
@@ -890,6 +1021,7 @@ def _pair_page_images_with_messages(
     bubble_records: List[Dict[str, Any]],
     room_messages: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
+    max_images = _get_max_images_per_room()
     norm_group = _normalize_group_label(group_name)
     max_bubble_gap = 8
     for gap_group, gap in PAGE_IMAGE_ADJACENCY_GAPS.items():
@@ -917,22 +1049,31 @@ def _pair_page_images_with_messages(
     if is_following:
         last_known_sender = ""
         for rec in sorted_records:
+            if rec.get("is_boundary_only") or rec.get("is_sticker_separator") or rec.get("is_duplicate"):
+                last_known_sender = ""
+                continue
             s_val = (rec.get("sender") or "").strip()
             if _normalize_message_text(s_val) not in generic_senders:
                 last_known_sender = s_val
-            elif last_known_sender and not rec.get("is_text_candidate"):
+            elif last_known_sender and not rec.get("is_text_candidate") and rec.get("grouped_with_prev"):
                 rec["sender"] = last_known_sender
     else:
-        # Với nhóm ảnh gửi TRƯỚC bài đăng (is_preceding), kế thừa ngược từ bài đăng phía dưới
+        # Với nhóm ảnh gửi TRƯỚC bài đăng (is_preceding), kế thừa ngược từ bài đăng phía dưới khi cùng cụm gộp
         next_known_sender = ""
+        next_grouped = False
         for rec in reversed(sorted_records):
+            if rec.get("is_boundary_only") or rec.get("is_sticker_separator") or rec.get("is_duplicate"):
+                next_known_sender = ""
+                next_grouped = False
+                continue
             s_val = (rec.get("sender") or "").strip()
             if rec.get("is_text_candidate") and _normalize_message_text(s_val) not in generic_senders:
                 next_known_sender = s_val
-            elif next_known_sender and not rec.get("is_text_candidate") and _normalize_message_text(s_val) in generic_senders:
+            elif next_known_sender and next_grouped and not rec.get("is_text_candidate") and _normalize_message_text(s_val) in generic_senders:
                 rec["sender"] = next_known_sender
             elif _normalize_message_text(s_val) not in generic_senders:
                 next_known_sender = s_val
+            next_grouped = bool(rec.get("grouped_with_prev"))
 
     record_by_key = {}
     for rec in bubble_records:
@@ -1165,7 +1306,7 @@ def _pair_page_images_with_messages(
             assigned_image_keys.add(img_key)
         target["images"] = _dedupe_images(
             target.get("images", []) + [image],
-            max_images=MAX_IMAGES_PER_ROOM,
+            max_images=max_images,
         )
 
     return unmatched

@@ -54,39 +54,88 @@ def _save_message_images(
                 const rawNodes = Array.from(
                     document.querySelectorAll(messageSelector)
                 );
-                const messageNodes = rawNodes.filter((node) => {
+                const rawSkip = rawNodes.map((node) => {
                     if (node.classList && node.classList.contains('message-view')) {
-                        const hasChildItems = node.querySelector(
-                            '.chat-item, div[id^="msg_"], div[id^="bb_msg_id_"], .chat-message, .card--text, .content-bubble'
-                        );
-                        if (hasChildItems) return false;
+                        if (node.querySelector('.chat-item, div[id^="msg_"], div[id^="bb_msg_id_"], .chat-message, .card--text, .content-bubble')) {
+                            return true;
+                        }
                     }
-                    // Nếu container chứa nhiều tin con độc lập (>1), bỏ cha để giữ từng tin con;
-                    // nếu .chat-item chứa đúng 1 .chat-message (hoặc bb_msg_id_), ưu tiên giữ node con có ID thực và bỏ vỏ .chat-item để tránh trùng.
-                    const childMsgs = node.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message[data-component="bubble-message"], .chat-message');
-                    if (childMsgs.length > 1) return false;
-                    if (node.classList && node.classList.contains('chat-item') && childMsgs.length === 1) {
-                        return false;
+                    const canonicalMsgs = node.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"]');
+                    if (canonicalMsgs.length > 1) return true;
+                    const chatMsgs = node.querySelectorAll('.chat-message[data-component="bubble-message"], .chat-message');
+                    if (canonicalMsgs.length === 0 && chatMsgs.length > 1) return true;
+                    const selfHasMsgId = !!(node.id && (node.id.startsWith('bb_msg_id_') || node.id.startsWith('msg_')));
+                    if (!selfHasMsgId && node.classList && node.classList.contains('chat-item')) {
+                        const childNodes = Array.from(node.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message'));
+                        if (childNodes.some(cn => cn !== node && rawNodes.includes(cn))) return true;
                     }
-                    const parentBubble = node.parentElement
-                        ? node.parentElement.closest('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message, .card--text')
-                        : null;
-                    if (parentBubble && rawNodes.includes(parentBubble)) {
-                        const siblingSubMsgs = parentBubble.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message');
-                        if (siblingSubMsgs.length <= 1) return false;
+                    return false;
+                });
+                const keptSet = new Set();
+                rawNodes.forEach((node, i) => { if (!rawSkip[i]) keptSet.add(node); });
+                const messageNodes = rawNodes.filter((node, i) => {
+                    if (rawSkip[i]) return false;
+                    let p = node.parentElement;
+                    while (p && p !== document.body) {
+                        if (keptSet.has(p)) return false;
+                        p = p.parentElement;
                     }
                     return true;
                 });
                 const messageNodeSet = new Set(messageNodes);
 
+                const overallDeadline = Date.now() + 5000;
                 const isPlaceholderUrl = (u) => !u || u.startsWith('data:image/svg') || u.includes('R0lGODlhAQAB');
                 const isOutsideViewport = (el) => {
                     const r = el.getBoundingClientRect();
                     return r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > (window.innerHeight || 900);
                 };
+                const captureBlobDataUrl = async (blobUrl, imgEl) => {
+                    const fetchOnce = async () => {
+                        const fetchPromise = fetch(blobUrl);
+                        const timeoutPromise = new Promise((_, reject) =>
+                            setTimeout(() => reject(new Error('Tải ảnh blob quá thời gian (timeout)')), 2500)
+                        );
+                        const response = await Promise.race([fetchPromise, timeoutPromise]);
+                        if (!response.ok) {
+                            throw new Error(`Ảnh blob trả về HTTP ${response.status}.`);
+                        }
+                        const blob = await response.blob();
+                        return await new Promise((resolve, reject) => {
+                            const reader = new FileReader();
+                            reader.onload = () => resolve(reader.result);
+                            reader.onerror = () => reject(reader.error);
+                            reader.readAsDataURL(blob);
+                        });
+                    };
+                    try {
+                        return await fetchOnce();
+                    } catch (firstErr) {
+                        if (Date.now() < overallDeadline) {
+                            await new Promise((resolve) => setTimeout(resolve, 150));
+                            try {
+                                return await fetchOnce();
+                            } catch (secondErr) {
+                                if (imgEl && imgEl.tagName === 'IMG' && imgEl.complete && imgEl.naturalWidth > 0) {
+                                    const canvas = document.createElement('canvas');
+                                    canvas.width = imgEl.naturalWidth;
+                                    canvas.height = imgEl.naturalHeight;
+                                    const ctx = canvas.getContext('2d');
+                                    if (ctx) {
+                                        ctx.drawImage(imgEl, 0, 0);
+                                        return canvas.toDataURL('image/jpeg', 0.92);
+                                    }
+                                }
+                                throw secondErr;
+                            }
+                        }
+                        throw firstErr;
+                    }
+                };
 
                 // Zalo Web dùng IntersectionObserver với div[data-anchor-id] bên trong .album__item:
-                // khi ô chưa lọt vào viewport thì thẻ <img> chưa được gắn vào DOM!
+                // khi ô chưa lọt vào viewport thì thẻ <img> chưa được gắn vào DOM (và có thể bị thu hồi khi cuộn qua ô khác)
+                const capturedTileData = new Map();
                 const lazyTiles = Array.from(
                     bubble.querySelectorAll('.album__item, [data-component="photo"], .photo-item, .picture-item, div.picture')
                 ).filter((tile) => {
@@ -95,12 +144,39 @@ def _save_message_images(
                 });
                 if (lazyTiles.length > 0) {
                     for (const tile of lazyTiles) {
+                        if (Date.now() >= overallDeadline) break;
                         try {
                             tile.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
                         } catch (e) {}
-                        await new Promise((resolve) => setTimeout(resolve, 45));
+                        const tileDeadline = Math.min(overallDeadline, Date.now() + 350);
+                        let mountedImg = tile.querySelector('img');
+                        while (Date.now() < tileDeadline) {
+                            mountedImg = tile.querySelector('img');
+                            if (mountedImg) {
+                                const ms = (mountedImg.currentSrc || mountedImg.getAttribute('src') || '').trim();
+                                if (!isPlaceholderUrl(ms) && mountedImg.complete && mountedImg.naturalWidth > 0) {
+                                    break;
+                                }
+                            }
+                            await new Promise((resolve) => setTimeout(resolve, 45));
+                        }
+                        if (mountedImg) {
+                            const ms = (mountedImg.currentSrc || mountedImg.getAttribute('src') || '').trim();
+                            if (ms && (ms.startsWith('data:') || ms.startsWith('blob:'))) {
+                                try {
+                                    const dataUrl = ms.startsWith('data:') ? ms : await captureBlobDataUrl(ms, mountedImg);
+                                    const mRect = mountedImg.getBoundingClientRect();
+                                    capturedTileData.set(mountedImg, {
+                                        src: ms,
+                                        embeddedDataUrl: dataUrl,
+                                        width: mountedImg.naturalWidth || mountedImg.width || mRect.width || 0,
+                                        height: mountedImg.naturalHeight || mountedImg.height || mRect.height || 0,
+                                    });
+                                } catch (e) {}
+                            }
+                        }
                     }
-                    const mountDeadline = Date.now() + Math.min(2600, 600 + lazyTiles.length * 140);
+                    const mountDeadline = Math.min(overallDeadline, Date.now() + Math.min(1800, 400 + lazyTiles.length * 100));
                     while (Date.now() < mountDeadline) {
                         const allMounted = lazyTiles.every((tile) => !!tile.querySelector('img'));
                         if (allMounted) break;
@@ -112,8 +188,8 @@ def _save_message_images(
                 const elements = Array.from(
                     bubble.querySelectorAll(selector)
                 );
-                const needsLazyWait = elements.some((el) => {
-                    if (el.tagName !== 'IMG') return false;
+                const needsLazyWait = Date.now() < overallDeadline && elements.some((el) => {
+                    if (el.tagName !== 'IMG' || capturedTileData.has(el)) return false;
                     const u = (el.currentSrc || el.getAttribute('src') || '').trim();
                     const hasFallback = !!(
                         el.getAttribute('data-src') ||
@@ -128,16 +204,16 @@ def _save_message_images(
                 // Chỉ cuộn và chờ khi thực sự có thẻ <img> chưa nạp xong
                 if (needsLazyWait) {
                     for (const el of elements) {
-                        if (el.tagName === 'IMG' && isOutsideViewport(el)) {
+                        if (el.tagName === 'IMG' && !capturedTileData.has(el) && isOutsideViewport(el)) {
                             try {
                                 el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
                             } catch (e) {}
                         }
                     }
-                    const deadline = Date.now() + (elements.length > 2 ? 2200 : 1200);
+                    const deadline = Math.min(overallDeadline, Date.now() + (elements.length > 2 ? 1800 : 1000));
                     while (Date.now() < deadline) {
                         const allReady = elements.every((el) => {
-                            if (el.tagName !== 'IMG') return true;
+                            if (el.tagName !== 'IMG' || capturedTileData.has(el)) return true;
                             const u = (el.currentSrc || el.getAttribute('src') || '').trim();
                             return !isPlaceholderUrl(u) && el.complete && el.naturalWidth > 0;
                         });
@@ -174,13 +250,14 @@ def _save_message_images(
                             element.getAttribute('data-download-url') ||
                             srcsetUrl;
                         const dataSrc = explicitAttrSrc || bgUrl;
-                        if (element.tagName === 'IMG' && isPlaceholder && !dataSrc) {
+                        const preCaptured = capturedTileData.get(element);
+                        if (element.tagName === 'IMG' && !preCaptured && isPlaceholder && !dataSrc && Date.now() < overallDeadline) {
                             if (isOutsideViewport(element)) {
                                 try {
                                     element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
                                 } catch (e) {}
                             }
-                            const imgDeadline = Date.now() + 600;
+                            const imgDeadline = Math.min(overallDeadline, Date.now() + 500);
                             while (Date.now() < imgDeadline) {
                                 rawSrc = (element.currentSrc || element.getAttribute('src') || '').trim();
                                 isPlaceholder = isPlaceholderUrl(rawSrc);
@@ -188,7 +265,7 @@ def _save_message_images(
                                 await new Promise((resolve) => setTimeout(resolve, 75));
                             }
                         }
-                        const src = (!isPlaceholder ? rawSrc : '') || dataSrc || rawSrc;
+                        const src = (preCaptured && preCaptured.src) || (!isPlaceholder ? rawSrc : '') || dataSrc || rawSrc;
                         let sourceText = '';
                         let sourceBubbleIndex = -1;
                         let sourceBubbleKey = '';
@@ -217,62 +294,26 @@ def _save_message_images(
                             }
                             ancestor = ancestor.parentElement;
                         }
-                        let embeddedDataUrl = null;
-                        if (src && src.startsWith('data:')) {
+                        let embeddedDataUrl = (preCaptured && preCaptured.embeddedDataUrl) || null;
+                        if (!embeddedDataUrl && src && src.startsWith('data:')) {
                             embeddedDataUrl = src;
-                        } else if (src && src.startsWith('blob:')) {
-                            if (element.tagName === 'IMG' && (!element.complete || element.naturalWidth === 0)) {
-                                const blobWaitDeadline = Date.now() + 800;
+                        } else if (!embeddedDataUrl && src && src.startsWith('blob:')) {
+                            if (element.tagName === 'IMG' && (!element.complete || element.naturalWidth === 0) && Date.now() < overallDeadline) {
+                                const blobWaitDeadline = Math.min(overallDeadline, Date.now() + 700);
                                 while (Date.now() < blobWaitDeadline) {
                                     if (element.complete && element.naturalWidth > 0) break;
                                     await new Promise((resolve) => setTimeout(resolve, 60));
                                 }
                             }
-                            const fetchBlobAsDataUrl = async () => {
-                                const fetchPromise = fetch(src);
-                                const timeoutPromise = new Promise((_, reject) =>
-                                    setTimeout(() => reject(new Error('Tải ảnh blob quá thời gian (timeout)')), 4000)
-                                );
-                                const response = await Promise.race([fetchPromise, timeoutPromise]);
-                                if (!response.ok) {
-                                    throw new Error(`Ảnh blob trả về HTTP ${response.status}.`);
-                                }
-                                const blob = await response.blob();
-                                return await new Promise((resolve, reject) => {
-                                    const reader = new FileReader();
-                                    reader.onload = () => resolve(reader.result);
-                                    reader.onerror = () => reject(reader.error);
-                                    reader.readAsDataURL(blob);
-                                });
-                            };
-                            try {
-                                embeddedDataUrl = await fetchBlobAsDataUrl();
-                            } catch (firstErr) {
-                                await new Promise((resolve) => setTimeout(resolve, 200));
-                                try {
-                                    embeddedDataUrl = await fetchBlobAsDataUrl();
-                                } catch (secondErr) {
-                                    if (element.tagName === 'IMG' && element.complete && element.naturalWidth > 0) {
-                                        const canvas = document.createElement('canvas');
-                                        canvas.width = element.naturalWidth;
-                                        canvas.height = element.naturalHeight;
-                                        const ctx = canvas.getContext('2d');
-                                        if (ctx) {
-                                            ctx.drawImage(element, 0, 0);
-                                            embeddedDataUrl = canvas.toDataURL('image/jpeg', 0.92);
-                                        }
-                                    }
-                                    if (!embeddedDataUrl) throw secondErr;
-                                }
-                            }
+                            embeddedDataUrl = await captureBlobDataUrl(src, element);
                         }
                         return {
                             src,
                             embeddedDataUrl,
                             hasExplicitDataSrc: !!explicitAttrSrc,
-                            width: element.naturalWidth || element.width ||
+                            width: (preCaptured && preCaptured.width) || element.naturalWidth || element.width ||
                                 rect.width || 0,
-                            height: element.naturalHeight || element.height ||
+                            height: (preCaptured && preCaptured.height) || element.naturalHeight || element.height ||
                                 rect.height || 0,
                             sourceText,
                             sourceBubbleIndex,
