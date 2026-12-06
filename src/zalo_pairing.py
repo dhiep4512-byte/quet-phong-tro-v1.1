@@ -98,6 +98,30 @@ PAGE_IMAGE_ADJACENCY_GAPS = {
 }
 
 
+def _get_effective_preceding_groups() -> set:
+    groups = set(PRECEDING_IMAGE_GROUPS)
+    try:
+        from config import load_config
+        cfg = load_config()
+        extra = cfg.get("zalo_preceding_image_groups") or []
+        for g in extra:
+            if isinstance(g, str) and g.strip():
+                groups.add(g.strip().casefold())
+    except Exception:
+        pass
+    return groups
+
+
+def _get_max_images_per_room() -> int:
+    try:
+        from config import load_config
+        cfg = load_config()
+        val = int(cfg.get("max_images_per_room") or MAX_IMAGES_PER_ROOM)
+        return max(1, min(30, val))
+    except Exception:
+        return MAX_IMAGES_PER_ROOM
+
+
 def is_ignored_image_url(url: str) -> bool:
     if not url:
         return False
@@ -408,7 +432,7 @@ def _is_time_compatible(
     target_msg: Dict[str, Any],
     candidate_msg: Dict[str, Any],
     direction: str = "following",
-    max_gap_minutes: int = 5,
+    max_gap_minutes: Optional[int] = None,
 ) -> bool:
     """Kiểm tra mốc thời gian gửi giữa bài đăng và bubble ảnh có nằm trong cửa sổ hợp lệ không."""
     t_target = target_msg.get("_msg_time")
@@ -417,6 +441,14 @@ def _is_time_compatible(
         return True
     if _has_shared_listing_identity(target_msg, candidate_msg):
         return True
+    if max_gap_minutes is None:
+        s1 = _normalize_message_text(target_msg.get("sender", ""))
+        s2 = _normalize_message_text(candidate_msg.get("sender", ""))
+        generic = {"", "thành viên nhóm", "zalo", "người dùng"}
+        if s1 not in generic and s2 not in generic and s1 == s2:
+            max_gap_minutes = 8
+        else:
+            max_gap_minutes = 2
     if direction == "following":
         diff_seconds = (t_cand - t_target).total_seconds()
     else:
@@ -746,7 +778,7 @@ def _prepare_group_messages(
     group_name: str,
     messages: List[Dict[str, Any]],
 ) -> tuple:
-    if _is_group_in_set(group_name, PRECEDING_IMAGE_GROUPS):
+    if _is_group_in_set(group_name, _get_effective_preceding_groups()):
         return _attach_preceding_images(messages)
     # Mọi nhóm khác mặc định dùng _attach_following_images (có hỗ trợ ghép cả trước lẫn sau)
     return _attach_following_images(messages, group_name=group_name)
@@ -792,7 +824,7 @@ def _pair_page_images_with_messages(
         if norm_gap == norm_group or norm_gap in norm_group or norm_group in norm_gap:
             max_bubble_gap = gap
             break
-    is_preceding = _is_group_in_set(group_name, PRECEDING_IMAGE_GROUPS)
+    is_preceding = _is_group_in_set(group_name, _get_effective_preceding_groups())
     is_following = not is_preceding
     unmatched = []
     room_by_index = {

@@ -360,10 +360,24 @@ def _save_message_images(
                     images.append(image_data)
                     continue
 
-                response = request_context.get(src, timeout=3000)
+                response = None
+                last_req_err = None
+                for _attempt in range(3):
+                    try:
+                        response = request_context.get(src, timeout=8000)
+                        if response.ok or response.status < 500:
+                            break
+                    except Exception as req_err:
+                        last_req_err = req_err
+                    if _attempt < 2:
+                        time.sleep(0.35 * (_attempt + 1))
+
+                if response is None:
+                    errors.append(f"Không thể tải ảnh: {last_req_err}")
+                    continue
+
                 if not response.ok:
                     errors.append(f"Ảnh trả về HTTP {response.status}.")
-                    images.append(image_data)
                     continue
 
                 content_type = response.headers.get(
@@ -373,7 +387,6 @@ def _save_message_images(
                     errors.append(
                         "Liên kết trong tin nhắn không trả về dữ liệu ảnh."
                     )
-                    images.append(image_data)
                     continue
 
                 content_length = response.headers.get("content-length")
@@ -382,20 +395,15 @@ def _save_message_images(
                     and int(content_length) > MAX_IMAGE_SIZE_BYTES
                 ):
                     errors.append("Ảnh vượt quá giới hạn lưu 20 MB.")
-                    images.append(image_data)
                     continue
 
                 image_bytes = response.body()
 
             if not image_bytes:
                 errors.append("Ảnh tải về không có dữ liệu.")
-                if not is_embedded:
-                    images.append(image_data)
                 continue
             if len(image_bytes) > MAX_IMAGE_SIZE_BYTES:
                 errors.append("Ảnh vượt quá giới hạn lưu 20 MB.")
-                if not is_embedded:
-                    images.append(image_data)
                 continue
 
             if content_type == "image/jpg":

@@ -391,6 +391,22 @@ with tab1:
                     )
                 )
 
+            def _flush_deferred_images():
+                while deferred_image_messages:
+                    message = deferred_image_messages.pop(0)
+                    added = attach_images_to_room_for_message(
+                        message["group_name"],
+                        message["raw_text"],
+                        message["images"],
+                    )
+                    if added is None:
+                        deferred_unmatched_messages.append(message)
+                    else:
+                        scan_stats["images_saved"] += added
+                while deferred_unmatched_messages:
+                    message = deferred_unmatched_messages.pop(0)
+                    save_unmatched_images(message)
+
             with st.spinner("Đang quét và lưu từng tin nhắn..."):
                 try:
                     collector = ZaloCollector(headless=config.get("zalo_headless", False))
@@ -402,18 +418,19 @@ with tab1:
                         on_progress=update_scan_progress,
                         on_unmatched_images=defer_unmatched_images,
                         skip_existing=not force_rescan,
-                        since_timestamp=None,
+                        since_timestamp=since_time,
                     )
-                    # Chỉ cập nhật mốc thời gian ấn nút quét cho các nhóm quét không bị lỗi
+                    # Chỉ cập nhật mốc thời gian ấn nút quét cho các nhóm không có lỗi và chưa được cập nhật mốc tin mới nhất
                     failed_groups = {
                         m.get("group_name")
                         for m in msgs
                         if m.get("processing_error") or m.get("retry_error")
                     }
-                    if not failed_groups:
+                    groups_with_msgs = {m.get("group_name") for m in msgs if m.get("raw_text")}
+                    if not failed_groups and len(msgs) == 0:
                         set_last_scan_time("__global__", scan_started_at)
                     for g in groups:
-                        if g not in failed_groups:
+                        if g not in failed_groups and g not in groups_with_msgs:
                             set_last_scan_time(g, scan_started_at)
 
                     # L\u01b0u th\u1ed1ng k\u00ea l\u1ea7n qu\u00e9t
@@ -423,18 +440,7 @@ with tab1:
                         rooms_count=scan_stats.get("success", 0),
                     )
 
-                    for message in deferred_image_messages:
-                        added = attach_images_to_room_for_message(
-                            message["group_name"],
-                            message["raw_text"],
-                            message["images"],
-                        )
-                        if added is None:
-                            deferred_unmatched_messages.append(message)
-                        else:
-                            scan_stats["images_saved"] += added
-                    for message in deferred_unmatched_messages:
-                        save_unmatched_images(message)
+                    _flush_deferred_images()
                     for message in msgs:
                         for image_error in message.get("image_errors", []):
                             st.warning(
@@ -487,6 +493,10 @@ with tab1:
                         time.sleep(2)
                         st.rerun()
                 except Exception as e:
+                    try:
+                        _flush_deferred_images()
+                    except Exception:
+                        pass
                     scan_status.update(
                         label=f"Lỗi quét sau khi đã lưu {scan_stats['scanned']} tin.",
                         state="error",

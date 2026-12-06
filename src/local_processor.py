@@ -59,12 +59,34 @@ def is_out_of_stock_message(raw_text: str) -> bool:
     clean = raw_text.replace("\xa0", " ")
     norm = _normalize(clean)
 
+    non_stock_lines = [line.strip() for line in norm.splitlines() if line.strip()]
+    is_detailed_listing = (
+        len(non_stock_lines) >= 5
+        and bool(re.search(r"\b\d+(?:[.,]\d+)?\s*(?:tr|trieu|m)\b", norm))
+        and bool(re.search(r"\b(?:dia\s*chi|ngo|ngach|pho|duong|quan|m2)\b", norm))
+    )
+
+    # Nếu là bài đăng chi tiết có thông tin giá + địa chỉ và chỉ dùng từ 'full/hết' để mô tả nội thất/dịch vụ
+    has_amenity_full_context = bool(
+        re.search(
+            r"\b(?:noi\s+that|do\s+dac|do\s+dung|trang\s+bi|tien\s+nghi|tien\s+ich|options?|setup)\b[^.!?\n]{0,25}\bfull\b"
+            r"|\bfull\s+(?:do|noi\s+that|thiet\s+bi|options?|co\s+ban|nhu\s+hinh|nhu\s+anh|du)\b"
+            r"|\b(?:bao|free|mien\s+phi|du|moi|sac|dung|co|lap)\s+(?:\w+\s+){0,3}het\b",
+            norm,
+        )
+    )
+    if is_detailed_listing and has_amenity_full_context:
+        # Chỉ coi là hết phòng nếu có cụm khẳng định hết phòng rõ ràng ở tiêu đề/dòng đầu
+        first_line = non_stock_lines[0] if non_stock_lines else ""
+        if not re.search(r"\b(?:da\s+het|het\s+phong|da\s+full|bao\s+full|full\s+phong|da\s+coc|da\s+chot)\b", first_line):
+            return False
+
     # 1. Các mẫu báo hết phòng trực tiếp: 'hết phòng', 'hết p', 'đi hết phòng', 'đã hết phòng', 'hết sạch phòng', 'kín phòng'
     if re.search(r"\b(?:da\s+)?(?:di\s+)?het\s+(?:sach\s+)?(?:phong|p\b|can\b|studio\b)", norm):
         return True
 
     # 2. Báo full: 'đã full', 'full cả tòa', 'báo full', 'full rồi', 'full nhé', 'full phòng', 'full p'
-    # Tránh nhầm với mô tả kiến trúc: 'ban công thoáng full phòng', 'cửa sổ full phòng'
+    # Tránh nhầm với mô tả kiến trúc hoặc nội thất: 'ban công thoáng full phòng', 'nội thất full nhé'
     if re.search(r"\b(?:da\s+full|bao\s+full|full\s+het)\b", norm):
         return True
     if re.search(r"\b(?:da\s+)?kin\s+(?:phong|p\b|can\b)\b", norm):
@@ -72,14 +94,16 @@ def is_out_of_stock_message(raw_text: str) -> bool:
     if re.search(r"\bfull\s+(?:ca\s+toa|toa)\b", norm):
         return True
     if re.search(r"\bfull\s+(?:roi|r|nhe|mn|a|nha|em|chi|bac|ban)\b", norm):
-        return True
+        if not re.search(r"\b(?:noi\s+that|do|trang\s+bi|tien\s+nghi|tien\s+ich|options?|setup)\b[^.!?\n]{0,20}\bfull\b", norm):
+            return True
     if re.search(r"\bfull\s+(?:\d+\s*)?(?:phong|p\b|can\b)", norm):
-        if not re.search(r"\b(?:ban\s+cong|cua\s+so|kinh|thoang|view|anh\s+sang)\s+(?:\w+\s+)?full\s+(?:phong|p\b|can\b)", norm):
+        if not re.search(r"\b(?:ban\s+cong|cua\s+so|kinh|thoang|view|anh\s+sang|noi\s+that|do|tien\s+nghi)\s+(?:\w+\s+)?full\s+(?:phong|p\b|can\b)", norm):
             return True
 
     # 3. 'hết rồi', 'đã hết rồi', 'hết em', 'hết ạ', 'hết nhé', 'hết rồi chị ạ'
     if re.search(r"\b(?:da\s+)?het\s+(?:roi|em|a|nhe|chi|bac|ban|nha)\b", norm):
-        return True
+        if not re.search(r"\b(?:bao|free|mien\s+phi|du|moi|sac|dung|co|lap)\s+(?:\w+\s+){0,3}het\b", norm):
+            return True
 
     # 4. 'đã cọc', 'đã chốt', 'đã thuê', 'cọc rồi', 'chốt rồi', 'thuê rồi'
     if re.search(r"\b(?:da\s+(?:coc|chot|thue|cho\s+thue)|(?:coc|chot|thue)\s+(?:roi|xong|het))\b", norm):
@@ -92,12 +116,6 @@ def is_out_of_stock_message(raw_text: str) -> bool:
         return True
 
     # 6. Dòng ngắn kết thúc bằng 'hết' hoặc 'full' (ví dụ: '67 thái thịnh full', '132 hoa bằng full p', 'ngõ 46 phạm ngọc thạch - full', '60 phú đô hết', 'miêu nha hết')
-    non_stock_lines = [line.strip() for line in norm.splitlines() if line.strip()]
-    is_detailed_listing = (
-        len(non_stock_lines) >= 5
-        and bool(re.search(r"\b\d+(?:[.,]\d+)?\s*(?:tr|trieu|m)\b", norm))
-        and bool(re.search(r"\b(?:dia\s*chi|ngo|ngach|pho|duong|quan|m2)\b", norm))
-    )
     for line in non_stock_lines:
         # Báo hết ở cuối dòng: '60 phú đô hết', 'miêu nha hết'
         if re.search(r"\bhet\s*[!.\s❌]*$", line):

@@ -30,6 +30,8 @@ DEFAULT_CONFIG = {
         "Tìm phòng trọ Quận 10, Quận 3",
         "Phòng trọ Bình Thạnh giá rẻ"
     ],
+    "zalo_preceding_image_groups": [],
+    "max_images_per_room": 12,
     "scrape_interval_minutes": 15,
     "auto_publish": False, # If False, requires human approval in Dashboard
     "contact_phone_override": "" # SĐT của bạn nếu muốn thay thế SĐT gốc của bài

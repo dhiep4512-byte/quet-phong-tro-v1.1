@@ -278,9 +278,13 @@ def get_scan_sessions(limit: int = 50) -> list:
     finally:
         conn.close()
 
-# Các dòng reaction/timestamp của Zalo xuất hiện ở cuối tin nhắn
+# Các dòng reaction/timestamp/nút mở rộng của Zalo xuất hiện ở cuối tin nhắn
 _ZALO_REACTION_LINE = re.compile(
-    r"^(?:/-[A-Za-z]+|:[()><oODPpdSshH=~-]+|<3|\d{1,2}:\d{2}(?::\d{2})?|\d+)$"
+    r"^(?:/-[A-Za-z]+|:[()><oODPpdSshH=~-]+|<3|\d{1,2}:\d{2}(?::\d{2})?|\d+|xem\s+thêm|see\s+more)$",
+    re.IGNORECASE,
+)
+_ZALO_UNICODE_REACTION_LINE = re.compile(
+    r"^[\s\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\d]+$"
 )
 
 
@@ -292,7 +296,9 @@ def _strip_zalo_reactions(text: str) -> str:
         if not last:
             lines.pop()
             continue
-        if _ZALO_REACTION_LINE.match(last):
+        if _ZALO_REACTION_LINE.match(last) or (
+            len(last) <= 20 and _ZALO_UNICODE_REACTION_LINE.match(last) and not re.search(r"[A-Za-zÀ-ỹ]", last)
+        ):
             lines.pop()
             continue
         break
@@ -1029,21 +1035,40 @@ def auto_heal_missing_room_images() -> int:
                 WHERE group_name = ? 
                 AND status != 'dismissed'
                 AND (room_id IS NULL OR room_id = ?)
-                AND (
-                    abs(strftime('%s', created_at) - strftime('%s', ?)) <= 600
-                    OR (raw_text != '' AND raw_text = ?)
-                )
+                AND raw_text != ''
                 ORDER BY id ASC
-            """, (group_name, room_id, created_at, room["original_text"] or "")).fetchall()
+            """, (group_name, room_id)).fetchall()
+
+            room_orig_text = room["original_text"] or ""
+            room_hash = compute_hash(room_orig_text, group_name) if room_orig_text else ""
+            room_codes = set(
+                re.findall(
+                    r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b",
+                    room_orig_text.casefold(),
+                )
+            )
 
             matched_images = []
             matched_pending_ids = []
             for p in pendings:
-                p_text = p["raw_text"] if "raw_text" in p.keys() else ""
-                if p_text and room["original_text"]:
+                p_text = (p["raw_text"] if "raw_text" in p.keys() else "") or ""
+                if not p_text.strip():
+                    continue
+                p_hash = compute_hash(p_text, group_name)
+                p_codes = set(
+                    re.findall(
+                        r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b",
+                        p_text.casefold(),
+                    )
+                )
+                is_exact_match = bool(room_hash and p_hash == room_hash)
+                is_code_match = bool(room_codes and p_codes and (room_codes & p_codes))
+                if not (is_exact_match or is_code_match):
+                    continue
+                if room_orig_text:
                     try:
                         from src.zalo_collector import _is_different_listing_boundary
-                        if _is_different_listing_boundary(p_text, room["original_text"]):
+                        if _is_different_listing_boundary(p_text, room_orig_text):
                             continue
                     except Exception:
                         pass

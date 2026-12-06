@@ -37,6 +37,22 @@ def get_services():
     
     return config, processor, sheets, social
 
+def _log_skipped_message(reason: str, group_name: str, raw_text: str) -> None:
+    try:
+        if len((raw_text or "").strip()) < 40:
+            return
+        from pathlib import Path
+        from datetime import datetime
+        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        snippet = (raw_text or "").replace("\n", " ")[:120].replace('"', "'")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_dir / "skipped_messages.log", "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] [{group_name}] {reason}: \"{snippet}\"\n")
+    except Exception:
+        pass
+
+
 def process_single_message(raw_text: str, group_name: str = "Thủ công", sender: str = "Người dùng", images: list = None, auto_sync_sheets: bool = True, auto_post: bool = False, scan_session_id: int = None, *args, **kwargs) -> Dict[str, Any]:
     """
     Quy trình xử lý 1 tin nhắn Zalo:
@@ -54,6 +70,7 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
         }
 
     if is_out_of_stock_message(raw_text):
+        _log_skipped_message("out_of_stock", group_name, raw_text)
         return {
             "success": False,
             "skipped": True,
@@ -166,6 +183,7 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
                     conn.commit()
                 finally:
                     conn.close()
+            _log_skipped_message("missing_room_info", group_name, raw_text)
             return {
                 "success": False,
                 "skipped": True,

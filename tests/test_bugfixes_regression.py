@@ -1278,6 +1278,77 @@ class BugfixRegressionTests(unittest.TestCase):
         # Khi scrollTop đã dịch chuyển thành công qua JS, không gọi thêm page.mouse.wheel
         page.mouse.wheel.assert_not_called()
 
+    def test_auto_heal_does_not_attach_generic_pending_images_to_unrelated_empty_room(self):
+        import tempfile
+        from pathlib import Path
+        import src.database as db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_db = Path(tmpdir) / "test.db"
+            img_file = Path(tmpdir) / "orphan.jpg"
+            img_file.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 32)
+            with patch.object(db, "DB_PATH", tmp_db):
+                db.init_db()
+                raw_id = db.insert_raw_message(
+                    "NEW HOMES 03",
+                    "Sale A",
+                    "Mã NH901\nĐịa chỉ: Ngõ 10 Xuân Thủy\nGiá 4tr",
+                    [],
+                )
+                room_id = db.insert_room(
+                    raw_id=raw_id,
+                    group_name="NEW HOMES 03",
+                    room_data={
+                        "title": "Phòng NH901",
+                        "price": "4 triệu",
+                        "address": "Ngõ 10 Xuân Thủy",
+                        "district": "Cầu Giấy",
+                        "original_text": "Mã NH901\nĐịa chỉ: Ngõ 10 Xuân Thủy\nGiá 4tr",
+                        "images": [],
+                    },
+                )
+                # Ảnh chờ không rõ text (ví dụ "HD") -> không được tự ghép sang phòng NH901
+                db.save_pending_room_images(
+                    "NEW HOMES 03",
+                    "",
+                    [{"url": "", "path": str(img_file)}],
+                )
+                healed = db.auto_heal_missing_room_images()
+                self.assertEqual(healed, 0)
+                room = db.get_room_by_id(room_id)
+                self.assertEqual(room["images"], [])
+
+    def test_out_of_stock_does_not_reject_amenity_full_phrases_in_detailed_listing(self):
+        listing = (
+            "Mã NH888\n"
+            "Địa chỉ: Ngõ 68 Cầu Giấy\n"
+            "Giá 4tr5\n"
+            "Phòng 28m2 ban công thoáng\n"
+            "Nội thất full nhé, bao điện nước hết ạ\n"
+            "Liên hệ 0909123456"
+        )
+        self.assertFalse(is_out_of_stock_message(listing))
+
+    def test_strip_zalo_reactions_removes_unicode_emojis_and_see_more(self):
+        base = "Mã NH777\nĐịa chỉ: Ngõ 12 Láng Hạ\nGiá 4tr"
+        with_reactions = base + "\n❤️ 2\nXem thêm"
+        self.assertEqual(
+            compute_hash(base, "Group A"),
+            compute_hash(with_reactions, "Group A"),
+        )
+
+    def test_time_compatible_tightens_generic_sender_and_allows_same_sender_within_8_minutes(self):
+        from src.zalo_pairing import _is_time_compatible
+
+        t0 = datetime(2026, 12, 2, 10, 0, tzinfo=VIETNAM_TIMEZONE)
+        target_same = {"sender": "Sale A", "_msg_time": t0, "raw_text": "Phòng A"}
+        cand_7m = {"sender": "Sale A", "_msg_time": t0 + timedelta(minutes=7), "raw_text": "HD"}
+        self.assertTrue(_is_time_compatible(target_same, cand_7m, direction="following"))
+
+        target_generic = {"sender": "Thành viên nhóm", "_msg_time": t0, "raw_text": "Phòng A"}
+        cand_4m = {"sender": "Thành viên nhóm", "_msg_time": t0 + timedelta(minutes=4), "raw_text": "HD"}
+        self.assertFalse(_is_time_compatible(target_generic, cand_4m, direction="following"))
+
 
 if __name__ == "__main__":
     unittest.main()
