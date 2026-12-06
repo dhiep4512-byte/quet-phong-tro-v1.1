@@ -208,7 +208,12 @@ with tab1:
             else:
                 st.error(res["message"])
 
-        last_scan_time = get_last_scan_time()
+        global_scan_time = get_last_scan_time()
+        target_groups = config.get("zalo_target_groups", [])
+        group_scan_times = [t for g in target_groups if (t := get_last_scan_time(g)) is not None]
+        last_scan_time = max(group_scan_times) if group_scan_times else global_scan_time
+        if global_scan_time and last_scan_time and global_scan_time > last_scan_time:
+            last_scan_time = global_scan_time
         if last_scan_time:
             st.info(
                 f"🕒 **Mốc thời gian lần quét trước**: `{format_vietnam_datetime(last_scan_time.isoformat())}`  \n"
