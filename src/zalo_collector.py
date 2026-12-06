@@ -290,7 +290,7 @@ class ZaloCollector:
                         else set()
                     )
                     group_since_time = since_timestamp if since_timestamp is not None else (
-                        get_last_scan_time(group_name)
+                        (get_last_scan_time(group_name) or get_last_scan_time())
                         if (skip_existing and _retry_only is None and _retry_groups is None)
                         else None
                     )
@@ -487,6 +487,8 @@ class ZaloCollector:
 
                         reached_since_time = False
                         older_timed_streak = 0
+                        active_date_label_dt = None
+                        cutoff_checked_keys = set()
                         running_ref_dt = chat_ref_dt
                         last_seen_b_time = None
                         prev_step_keys = set()
@@ -516,13 +518,14 @@ class ZaloCollector:
                             try:
                                 dom_snapshot = page.evaluate(
                                     """(sel) => {
+                                        const scrollRoot = document.querySelector('#chatViewContainer, .chat-message-list, .message-view, .chat-scroll, [data-id="div_Messages_Wrapper"]') || document;
                                         const nodes = Array.from(document.querySelectorAll(sel));
                                         const dividers = Array.from(
-                                            document.querySelectorAll('.chat-date, .message-date, [class*="date-divider"], [class*="chat-date"]')
+                                            scrollRoot.querySelectorAll('.chat-date, .message-date, [class*="date-divider"], [class*="chat-date"]')
                                         ).map(d => ({
                                             top: d.getBoundingClientRect().top,
                                             text: (d.innerText || '').trim()
-                                        })).filter(d => d.text);
+                                        })).filter(d => d.text).sort((a, b) => a.top - b.top);
                                         return nodes.map((el, idx) => {
                                             // Loại trừ container .message-view hoặc container chứa nhiều tin con độc lập (>1)
                                             let skip = false;
@@ -702,7 +705,12 @@ class ZaloCollector:
                                         else None
                                     )
                                     if parsed_label_dt is not None:
+                                        active_date_label_dt = parsed_label_dt
                                         running_ref_dt = parsed_label_dt
+                                    elif active_date_label_dt is not None and running_ref_dt is not None and running_ref_dt.date() >= active_date_label_dt.date():
+                                        # Vừa cuộn vượt lên trên divider ngày đang xét -> hạ ngày xuống ngày trước đó
+                                        running_ref_dt = (active_date_label_dt - timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=0)
+                                        active_date_label_dt = None
                                     elif next_label_dt is not None and running_ref_dt is not None and running_ref_dt.date() >= next_label_dt.date():
                                         # Divider nằm ngay dưới bubble -> bubble thuộc ngày trước ngày của divider đó
                                         running_ref_dt = (next_label_dt - timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=0)
@@ -712,10 +720,8 @@ class ZaloCollector:
                                     b_time = None
                                     if dom_time_str:
                                         b_time = parse_zalo_message_time(dom_time_str, reference_dt=bubble_ref_dt)
-                                    if b_time is None:
-                                        b_time = parse_zalo_message_time(time_fallback_text, reference_dt=bubble_ref_dt)
 
-                                    is_reliable_time = bool(dom_time_str or not _is_chat_page_transcript(time_fallback_text))
+                                    is_reliable_time = bool(dom_time_str)
                                     if (
                                         b_time is not None
                                         and parsed_label_dt is None
@@ -794,10 +800,11 @@ class ZaloCollector:
 
                                     if since_cutoff is not None:
                                         if b_time is not None and b_time < since_cutoff:
-                                            if bool(dom_time_str):
+                                            if bool(dom_time_str) and bubble_key not in cutoff_checked_keys:
+                                                cutoff_checked_keys.add(bubble_key)
                                                 older_timed_streak += 1
-                                                # Hard guard: nếu đã lùi quá sâu (> 12h trước since_cutoff) -> dừng ngay
-                                                if b_time < since_cutoff - timedelta(hours=12):
+                                                # Hard guard: nếu đã lùi quá 15 phút trước since_cutoff -> dừng ngay
+                                                if b_time < since_cutoff - timedelta(minutes=15):
                                                     reached_since_time = True
                                                     break
                                             if bubble_key not in seen_bubble_keys and len(_normalize_message_text(pre_text)) >= 15:
@@ -826,12 +833,13 @@ class ZaloCollector:
                                                         "_scan_uid": scan_uid,
                                                     }
                                                 )
-                                            # Chỉ dừng toàn vòng cuộn khi gặp >= 3 bubble liên tiếp có dom_time_str cũ hơn mốc
-                                            if older_timed_streak >= 3:
+                                            # Dừng toàn vòng cuộn khi gặp >= 2 bubble mới duyệt có dom_time_str cũ hơn mốc
+                                            if older_timed_streak >= 2:
                                                 reached_since_time = True
                                                 break
                                             continue
-                                        elif b_time is not None and bool(dom_time_str):
+                                        elif b_time is not None and bool(dom_time_str) and bubble_key not in seen_bubble_keys and bubble_key not in cutoff_checked_keys:
+                                            cutoff_checked_keys.add(bubble_key)
                                             older_timed_streak = 0
 
                                     if bubble_key in seen_bubble_keys:

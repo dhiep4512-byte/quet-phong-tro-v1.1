@@ -402,7 +402,7 @@ with tab1:
                         on_progress=update_scan_progress,
                         on_unmatched_images=defer_unmatched_images,
                         skip_existing=not force_rescan,
-                        since_timestamp=since_time,
+                        since_timestamp=None,
                     )
                     # Chỉ cập nhật mốc thời gian ấn nút quét cho các nhóm quét không bị lỗi
                     failed_groups = {
