@@ -11,6 +11,7 @@ from src.local_processor import (
     is_group_invite_message,
     is_ignorable_message,
     is_master_lease_solicitation,
+    is_onboarding_or_policy_notice,
     is_out_of_stock_message,
     is_sales_push_notice,
     is_sender_metadata_message,
@@ -120,6 +121,8 @@ class ZaloCollector:
         norm = clean.casefold()
         if re.search(r"\b(?:hết|het|full|bảng giá|bang gia|địa chỉ|dia chi)\b", norm):
             return False
+        if re.fullmatch(r"\d{3,4}[a-z]?(?:\s*[-–:]\s*\d+(?:[.,]\d+)?\s*(?:tr|triệu|trieu|k))?", norm):
+            return True
         return bool(
             re.match(
                 r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+|video|clip|ảnh|hình|gửi\s+(?:thêm\s+)?(?:ảnh|hình)|chi\s+tiết\s+(?:ảnh|hình))\b",
@@ -138,6 +141,7 @@ class ZaloCollector:
             or is_group_invite_message(clean)
             or is_master_lease_solicitation(clean)
             or is_sales_push_notice(clean)
+            or is_onboarding_or_policy_notice(clean)
         ):
             return True
         if _is_image_attachment_metadata(clean) or is_sender_metadata_message(clean) or cls._is_sub_album_label(clean):
@@ -166,6 +170,38 @@ class ZaloCollector:
         if re.search(r"h[ôo]m\s+nay", d_txt, re.IGNORECASE):
             return now_dt
         return None
+
+    @staticmethod
+    def _extract_dom_epoch_time(*tokens: Any) -> Optional[datetime]:
+        """Trích xuất mốc thời gian chính xác tới mili-giây từ id/data-qid của Zalo Web (ví dụ bb_msg_id_1796536431975)."""
+        for tok in tokens:
+            if tok is None:
+                continue
+            if isinstance(tok, (int, float)) and 1577836800000 <= tok <= 4102444800000:
+                return datetime.fromtimestamp(float(tok) / 1000.0, VIETNAM_TIMEZONE)
+            s = str(tok).strip()
+            if not s:
+                continue
+            for m in re.finditer(r"(?:bb_msg_id_|message-frame_|@|-)(\d{13})(?:\D|$)", s):
+                ms = int(m.group(1))
+                if 1577836800000 <= ms <= 4102444800000:
+                    return datetime.fromtimestamp(ms / 1000.0, VIETNAM_TIMEZONE)
+        return None
+
+    @staticmethod
+    def _extract_dom_sender_uid(*tokens: Any) -> str:
+        """Trích xuất UID người gửi từ data-ava-uid hoặc id/data-qid dạng <ts13>_<senderUid>_g<groupId>."""
+        for tok in tokens:
+            s = str(tok or "").strip()
+            if not s:
+                continue
+            if re.fullmatch(r"\d{12,24}", s):
+                return f"uid:{s}"
+            m = re.search(r"\d{13}[_-](\d{12,24})[_-]g\d+", s)
+            if m:
+                return f"uid:{m.group(1)}"
+        return ""
+
 
     @staticmethod
     def _raise_if_profile_in_use(error: Exception) -> None:
@@ -324,7 +360,7 @@ class ZaloCollector:
                         
                         message_selector = (
                             ".message-view, .chat-item, .card--text, "
-                            "div[id^='msg_'], .content-bubble, .chat-message"
+                            "div[id^='msg_'], div[id^='bb_msg_id_'], .content-bubble, .chat-message"
                         )
                         message_locator = page.locator(message_selector)
                         # One listing can span separate text, sticker, and photo bubbles.
@@ -418,19 +454,22 @@ class ZaloCollector:
                                         const seenKeys = new Set();
                                         for (const el of nodes) {
                                             if (el.classList && el.classList.contains('message-view')) {
-                                                if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message, .card--text, .content-bubble')) continue;
+                                                if (el.querySelector('.chat-item, div[id^="msg_"], div[id^="bb_msg_id_"], .chat-message, .card--text, .content-bubble')) continue;
                                             }
-                                            const childMsgs = el.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                                            const childMsgs = el.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message[data-component="bubble-message"], .chat-message');
                                             if (childMsgs.length > 1) continue;
+                                            if (el.classList && el.classList.contains('chat-item') && childMsgs.length === 1) continue;
                                             const parentBubble = el.parentElement
-                                                ? el.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message, .card--text')
+                                                ? el.parentElement.closest('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message, .card--text')
                                                 : null;
                                             if (parentBubble && nodes.includes(parentBubble)) {
-                                                const subMsgs = parentBubble.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                                                const subMsgs = parentBubble.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message');
                                                 if (subMsgs.length <= 1) continue;
                                             }
                                             const txt = (el.innerText || '').trim();
-                                            const uid = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || txt.slice(0, 80);
+                                            const qidNode = el.querySelector('[data-qid]');
+                                            const qid = el.getAttribute('data-qid') || (qidNode ? qidNode.getAttribute('data-qid') : '') || '';
+                                            const uid = el.id || el.getAttribute('data-id') || qid || txt.slice(0, 80);
                                             if (seenKeys.has(uid)) continue;
                                             seenKeys.add(uid);
                                             let tStr = '';
@@ -453,7 +492,7 @@ class ZaloCollector:
                                                     }
                                                 }
                                             }
-                                            out.push({ text: txt, domTime: tStr });
+                                            out.push({ text: txt, domTime: tStr, uid, qid });
                                         }
                                         return out.slice(-10);
                                     }""",
@@ -467,8 +506,9 @@ class ZaloCollector:
                                             if compute_hash(b_txt, group_name) in existing_hashes:
                                                 b_dom_time = None
                                                 if since_cutoff is not None:
+                                                    b_dom_time = self._extract_dom_epoch_time(item.get("uid"), item.get("qid"))
                                                     dom_t_str = (item.get("domTime") or "").strip()
-                                                    if dom_t_str:
+                                                    if b_dom_time is None and dom_t_str:
                                                         b_dom_time = parse_zalo_message_time(dom_t_str, reference_dt=chat_ref_dt)
                                                     if b_dom_time is None:
                                                         b_dom_time = parse_zalo_message_time(b_txt, reference_dt=chat_ref_dt)
@@ -555,25 +595,27 @@ class ZaloCollector:
                                             text: (d.innerText || '').trim()
                                         })).filter(d => d.text).sort((a, b) => a.top - b.top);
                                         return nodes.map((el, idx) => {
-                                            // Loại trừ container .message-view hoặc container chứa nhiều tin con độc lập (>1)
+                                            // Loại trừ container .message-view, container chứa nhiều tin con (>1), hoặc vỏ .chat-item bọc ngoài 1 .chat-message
                                             let skip = false;
                                             if (el.classList && el.classList.contains('message-view')) {
-                                                if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message, .card--text, .content-bubble')) {
+                                                if (el.querySelector('.chat-item, div[id^="msg_"], div[id^="bb_msg_id_"], .chat-message, .card--text, .content-bubble')) {
                                                     skip = true;
                                                 }
                                             }
                                             if (!skip) {
-                                                const childMsgs = el.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                                                const childMsgs = el.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message[data-component="bubble-message"], .chat-message');
                                                 if (childMsgs.length > 1) {
+                                                    skip = true;
+                                                } else if (el.classList && el.classList.contains('chat-item') && childMsgs.length === 1 && nodes.includes(childMsgs[0])) {
                                                     skip = true;
                                                 }
                                             }
                                             if (!skip) {
                                                 const parentBubble = el.parentElement
-                                                    ? el.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message, .card--text')
+                                                    ? el.parentElement.closest('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message, .card--text')
                                                     : null;
                                                 if (parentBubble && nodes.includes(parentBubble)) {
-                                                    const subMsgs = parentBubble.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                                                    const subMsgs = parentBubble.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message');
                                                     if (subMsgs.length <= 1) skip = true;
                                                 }
                                             }
@@ -582,7 +624,11 @@ class ZaloCollector:
                                                 scanUid = 'zscan_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 8);
                                                 el.setAttribute('data-zalo-scan-uid', scanUid);
                                             }
-                                            const uid = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || scanUid;
+                                            const qidEl = skip ? null : el.querySelector('[data-qid]');
+                                            const qid = skip ? '' : (el.getAttribute('data-qid') || (qidEl ? qidEl.getAttribute('data-qid') : '') || '');
+                                            const frameEl = skip ? null : el.querySelector('[id^="message-frame_"]');
+                                            const frameId = frameEl ? (frameEl.id || '') : '';
+                                            const uid = el.id || el.getAttribute('data-id') || qid || frameId || scanUid;
                                             const rectTop = el.getBoundingClientRect().top;
                                             let dateLabel = '';
                                             for (let i = dividers.length - 1; i >= 0; i--) {
@@ -599,19 +645,26 @@ class ZaloCollector:
                                                 }
                                             }
                                             let sender = '';
-                                            const senderEl = el.querySelector('.message-sender-name, .sender-name, [class*="sender-name"]');
+                                            const senderEl = el.querySelector('.message-sender-name-content, .message-sender-name, .sender-name, [class*="sender-name"]');
                                             if (senderEl && !senderEl.closest('[class*="quote"]')) {
-                                                sender = (senderEl.innerText || '').trim();
+                                                sender = (senderEl.innerText || '').replace(/^a\s*\n+/i, '').trim();
                                             }
                                             if (!sender) {
-                                                const grpEl = el.closest('.chat-group, .message-group');
+                                                const grpEl = el.closest('.chat-group, .message-group, .chat-item');
                                                 if (grpEl) {
-                                                    const grpSender = grpEl.querySelector('.message-sender-name, .sender-name, [class*="sender-name"]');
+                                                    const grpSender = grpEl.querySelector('.message-sender-name-content, .message-sender-name, .sender-name, [class*="sender-name"]');
                                                     if (grpSender && !grpSender.closest('[class*="quote"]')) {
-                                                        sender = (grpSender.innerText || '').trim();
+                                                        sender = (grpSender.innerText || '').replace(/^a\s*\n+/i, '').trim();
                                                     }
                                                 }
                                             }
+                                            let senderUid = '';
+                                            const chatItemEl = el.closest('.chat-item') || el;
+                                            const avaNode = chatItemEl ? chatItemEl.querySelector('[data-ava-uid]') : null;
+                                            if (avaNode) {
+                                                senderUid = (avaNode.getAttribute('data-ava-uid') || '').trim();
+                                            }
+                                            const groupedWithPrev = !avaNode && !sender && !skip && !!el.closest('.chat-item');
                                             if (!sender && (el.classList.contains('me') || el.closest('.me'))) {
                                                 sender = '__SELF_ME__';
                                             }
@@ -668,7 +721,7 @@ class ZaloCollector:
                                                 }
                                             }
                                             const mediaEls = skip ? [] : el.querySelectorAll(
-                                                'img, [style*="background-image"], [data-src], [data-original], [data-lazy-src], [data-origin-src], [data-hd], .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture'
+                                                'img, [style*="background-image"], [data-src], [data-original], [data-lazy-src], [data-origin-src], [data-hd], .album__item, [data-component="photo"], .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture'
                                             );
                                             const imgEls = skip ? [] : Array.from(el.querySelectorAll('img'));
                                             const isStickerOnlyImg = (im) => {
@@ -677,16 +730,20 @@ class ZaloCollector:
                                             };
                                             const isAvatarOrIcon = (im) => {
                                                 const s = (im.getAttribute('src') || im.getAttribute('data-src') || '').toLowerCase();
-                                                return s.includes('avatar') || s.includes('ava-talk.zadn.vn') || s.includes('emoji') || s.includes('iconlike');
+                                                const cls = (im.className || '').toString().toLowerCase();
+                                                return s.includes('avatar') || s.includes('ava-talk.zadn.vn') || s.includes('emoji') || s.includes('iconlike') || cls.includes('react-icon');
                                             };
                                             const contentImgs = imgEls.filter(im => !isStickerOnlyImg(im) && !isAvatarOrIcon(im));
-                                            const photoContainers = skip ? [] : el.querySelectorAll('.photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture');
+                                            const rawPhotoContainers = skip ? [] : Array.from(el.querySelectorAll('.album__item, .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture')).filter(
+                                                pc => !pc.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')
+                                            );
+                                            const photoContainers = rawPhotoContainers;
                                             const hasSticker = !skip && (
-                                                (!!el.querySelector('[class*="sticker"]') && contentImgs.length === 0 && photoContainers.length === 0) ||
+                                                ((!!el.querySelector('[data-component="sticker"], .sticker-message, [class*="sticker"]')) && contentImgs.length === 0 && photoContainers.length === 0) ||
                                                 (imgEls.length > 0 && imgEls.every(isStickerOnlyImg))
                                             );
-                                            const hasMedia = (mediaEls.length > 0 || photoContainers.length > 0) && !hasSticker;
-                                            const imgSrcs = imgEls.map(
+                                            const hasMedia = (contentImgs.length > 0 || photoContainers.length > 0) && !hasSticker;
+                                            const imgSrcs = contentImgs.map(
                                                 im => im.getAttribute('src') || im.getAttribute('data-src') || ''
                                             ).filter(Boolean);
                                             const allImgsReady = contentImgs.length > 0 && contentImgs.length >= photoContainers.length && contentImgs.every(im => {
@@ -710,7 +767,7 @@ class ZaloCollector:
                                                     }
                                                 }
                                             }
-                                            return { skip, uid, scanUid, dateLabel, nextDateLabel, sender, domTime, isGroupTime, imgSrcs, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
+                                            return { skip, uid, qid, frameId, scanUid, dateLabel, nextDateLabel, sender, senderUid, groupedWithPrev, domTime, isGroupTime, imgSrcs, albumTileCount: photoContainers.length, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
                                         });
                                     }""",
                                     message_selector,
@@ -761,16 +818,22 @@ class ZaloCollector:
                                     else:
                                         bubble_ref_dt = None
 
+                                    epoch_b_time = self._extract_dom_epoch_time(
+                                        snap.get("uid"),
+                                        snap.get("qid"),
+                                        snap.get("frameId"),
+                                    )
                                     dom_time_str = snap.get("domTime", "")
-                                    b_time = None
-                                    if dom_time_str:
+                                    b_time = epoch_b_time
+                                    if b_time is None and dom_time_str:
                                         b_time = parse_zalo_message_time(dom_time_str, reference_dt=bubble_ref_dt)
                                     if b_time is None and time_fallback_text:
                                         b_time = parse_zalo_message_time(time_fallback_text, reference_dt=bubble_ref_dt)
 
-                                    is_reliable_time = bool(dom_time_str) or (b_time is not None)
+                                    is_reliable_time = (epoch_b_time is not None) or bool(dom_time_str) or (b_time is not None)
                                     if (
-                                        b_time is not None
+                                        epoch_b_time is None
+                                        and b_time is not None
                                         and parsed_label_dt is None
                                         and last_seen_b_time is not None
                                         and is_reliable_time
@@ -781,7 +844,7 @@ class ZaloCollector:
                                         running_ref_dt = b_time.replace(hour=23, minute=59, second=59, microsecond=0)
 
                                     if b_time is not None and is_reliable_time:
-                                        if last_seen_b_time is None or b_time <= last_seen_b_time + timedelta(hours=2):
+                                        if epoch_b_time is not None or last_seen_b_time is None or b_time <= last_seen_b_time + timedelta(hours=2):
                                             last_seen_b_time = b_time
                                             if parsed_label_dt is None:
                                                 end_of_b_day = b_time.replace(hour=23, minute=59, second=59, microsecond=0)
@@ -916,8 +979,20 @@ class ZaloCollector:
                                         active_bubble = pinned
 
                                     has_expanded = False
+                                    bubble_saved_scroll = None
                                     if need_expand_check or need_media_scan:
-                                        active_bubble.scroll_into_view_if_needed(timeout=1500)
+                                        try:
+                                            _bs = page.evaluate(
+                                                f"() => {{ {_FIND_SCROLL_CONTAINER_JS}; const el = _findChatScrollEl(); return el ? {{ st: el.scrollTop, sh: el.scrollHeight }} : null; }}"
+                                            )
+                                            if isinstance(_bs, dict):
+                                                bubble_saved_scroll = _bs
+                                        except Exception:
+                                            bubble_saved_scroll = None
+                                        try:
+                                            active_bubble.scroll_into_view_if_needed(timeout=1500)
+                                        except Exception:
+                                            pass
 
                                     if need_expand_check:
                                         try:
@@ -944,7 +1019,12 @@ class ZaloCollector:
                                         text = post_text or pre_text
                                     else:
                                         text = pre_text
-                                    sender_name = snap.get("sender") or "Thành viên nhóm"
+                                    sender_uid = self._extract_dom_sender_uid(
+                                        snap.get("senderUid"),
+                                        snap.get("uid"),
+                                        snap.get("qid"),
+                                    )
+                                    sender_name = snap.get("sender") or sender_uid or "Thành viên nhóm"
 
                                     is_text_candidate = (
                                         len(text) >= 15
@@ -1003,31 +1083,43 @@ class ZaloCollector:
                                     if need_media_scan or has_expanded:
                                         if not (use_dom_snapshot and snap.get("allImgsReady") and not has_expanded):
                                             try:
-                                                img_candidates = active_bubble.locator("img, [style*='background-image'], [data-src], .photo-item, .chat-image")
+                                                img_candidates = active_bubble.locator("img, [style*='background-image'], [data-src], .album__item, [data-component='photo'], .photo-item, .chat-image, div.picture")
                                                 candidate_count = img_candidates.count()
                                                 if candidate_count > 0:
                                                     try:
                                                         active_bubble.evaluate("""async (b) => {
-                                                            const items = b.querySelectorAll('img, [style*="background-image"], [data-src], .photo-item, .chat-image, div.picture');
+                                                            const items = b.querySelectorAll('.album__item, [data-component="photo"], img, [style*="background-image"], [data-src], .photo-item, .chat-image, div.picture');
                                                             for (const el of items) {
+                                                                if (el.querySelector && el.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')) continue;
                                                                 const r = el.getBoundingClientRect();
-                                                                if (r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > (window.innerHeight || 900)) {
+                                                                const needsMount = (el.classList && el.classList.contains('album__item') && !el.querySelector('img'));
+                                                                if (needsMount || r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > (window.innerHeight || 900)) {
                                                                     try {
                                                                         el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
                                                                     } catch (e) {}
+                                                                    if (needsMount) {
+                                                                        await new Promise(res => setTimeout(res, 40));
+                                                                    }
                                                                 }
                                                             }
                                                         }""")
                                                     except Exception:
                                                         pass
-                                                    _poll_deadline = time.time() + (2.8 if candidate_count > 2 else 1.8)
+                                                    _poll_deadline = time.time() + (3.2 if candidate_count > 2 else 1.8)
                                                     _last_ready_count = -1
                                                     _stagnant_since = time.time()
                                                     while time.time() < _poll_deadline:
                                                         try:
                                                             _img_status = active_bubble.evaluate("""(b) => {
-                                                                const imgs = Array.from(b.querySelectorAll('img'));
-                                                                if (imgs.length === 0) return { allReady: true, readyCount: 0 };
+                                                                const tiles = Array.from(b.querySelectorAll('.album__item')).filter(
+                                                                    t => !t.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')
+                                                                );
+                                                                const imgs = Array.from(b.querySelectorAll('img')).filter(im => {
+                                                                    const s = (im.getAttribute('src') || '').toLowerCase();
+                                                                    const cls = (im.className || '').toString().toLowerCase();
+                                                                    return !s.includes('ava-talk.zadn.vn') && !s.includes('iconlike') && !cls.includes('react-icon');
+                                                                });
+                                                                if (imgs.length === 0 && tiles.length === 0) return { allReady: true, readyCount: 0 };
                                                                 let readyCount = 0;
                                                                 for (const img of imgs) {
                                                                     const src = img.getAttribute('src') || '';
@@ -1035,7 +1127,8 @@ class ZaloCollector:
                                                                         readyCount++;
                                                                     }
                                                                 }
-                                                                return { allReady: readyCount === imgs.length, readyCount };
+                                                                const expectedMin = Math.max(imgs.length, tiles.length);
+                                                                return { allReady: expectedMin > 0 && readyCount >= expectedMin, readyCount };
                                                             }""")
                                                             if isinstance(_img_status, dict):
                                                                 if _img_status.get("allReady"):
@@ -1212,6 +1305,24 @@ class ZaloCollector:
                                             pass
                                     else:
                                         images, image_errors = [], []
+                                    if bubble_saved_scroll is not None:
+                                        try:
+                                            page.evaluate(
+                                                f"""(saved) => {{
+                                                    {_FIND_SCROLL_CONTAINER_JS}
+                                                    const el = _findChatScrollEl();
+                                                    if (!el || !saved) return;
+                                                    const bottomGap = (saved.sh || 0) - (saved.st || 0);
+                                                    if (bottomGap >= 0 && el.scrollHeight >= bottomGap) {{
+                                                        el.scrollTop = el.scrollHeight - bottomGap;
+                                                    }} else {{
+                                                        el.scrollTop = saved.st || 0;
+                                                    }}
+                                                }}""",
+                                                bubble_saved_scroll,
+                                            )
+                                        except Exception:
+                                            pass
                                     if images or image_errors:
                                         scanned_bubble_keys_with_media.add(bubble_key)
                                         if scan_uid:
@@ -1278,12 +1389,15 @@ class ZaloCollector:
                                         {
                                             "bubble_index": 0,
                                             "bubble_key": bubble_key,
+                                            "qid": snap.get("qid") or "",
                                             "scan_uid": scan_uid,
                                             "raw_text": text,
                                             "is_text_candidate": is_text_candidate,
                                             "is_boundary_only": is_boundary,
                                             "is_sticker_separator": is_sticker_sep,
                                             "sender": sender_name,
+                                            "sender_uid": sender_uid,
+                                            "grouped_with_prev": bool(snap.get("groupedWithPrev")),
                                             "msg_time": b_time,
                                         }
                                     )
@@ -1319,6 +1433,8 @@ class ZaloCollector:
                                     message = {
                                         "group_name": group_name,
                                         "sender": sender_name,
+                                        "_sender_uid": sender_uid,
+                                        "_grouped_with_prev": bool(snap.get("groupedWithPrev")),
                                         "raw_text": text,
                                         "images": images,
                                         "image_errors": image_errors,
@@ -1414,11 +1530,17 @@ class ZaloCollector:
                                                 let overlap = false;
                                                 for (const el of nodes) {
                                                     const suid = el.getAttribute('data-zalo-scan-uid') || '';
-                                                    const uid = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || suid;
-                                                    if (uid && prevSet.has('id:' + uid)) {
-                                                        overlap = true;
-                                                        break;
+                                                    const qEl = el.querySelector('[data-qid]');
+                                                    const qid = el.getAttribute('data-qid') || (qEl ? qEl.getAttribute('data-qid') : '') || '';
+                                                    const fEl = el.querySelector('[id^="message-frame_"]');
+                                                    const fid = fEl ? (fEl.id || '') : '';
+                                                    for (const cand of [el.id, el.getAttribute('data-id'), qid, fid, suid]) {
+                                                        if (cand && prevSet.has('id:' + cand)) {
+                                                            overlap = true;
+                                                            break;
+                                                        }
                                                     }
+                                                    if (overlap) break;
                                                 }
                                                 return { count: nodes.length, overlap };
                                             }""",
@@ -1480,6 +1602,9 @@ class ZaloCollector:
                             rec["bubble_index"] = idx
                             if rec.get("bubble_key"):
                                 index_by_key[rec["bubble_key"]] = idx
+                            if rec.get("qid"):
+                                index_by_key[rec["qid"]] = idx
+                                index_by_key[f"id:{rec['qid']}"] = idx
                             if rec.get("scan_uid"):
                                 index_by_key[rec["scan_uid"]] = idx
                         group_messages.reverse()
@@ -1544,12 +1669,15 @@ class ZaloCollector:
                                         extra_dom_id, extra_scan_uid, extra_img_src, extra_sender, extra_time_str, extra_is_sticker = extra_b.evaluate(
                                             """(el) => {
                                                 if (el.classList && el.classList.contains('message-view')) {
-                                                    if (el.querySelector('.chat-item, div[id^="msg_"], .chat-message')) return ['__SKIP__', '', '', '', '', false];
+                                                    if (el.querySelector('.chat-item, div[id^="msg_"], div[id^="bb_msg_id_"], .chat-message')) return ['__SKIP__', '', '', '', '', false];
                                                 }
-                                                const childMsgs = el.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                                                const childMsgs = el.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message[data-component="bubble-message"], .chat-message');
                                                 if (childMsgs.length > 1) return ['__SKIP__', '', '', '', '', false];
+                                                if (el.classList && el.classList.contains('chat-item') && childMsgs.length === 1) return ['__SKIP__', '', '', '', '', false];
                                                 const suid = el.getAttribute('data-zalo-scan-uid') || '';
-                                                const id = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || suid;
+                                                const qEl = el.querySelector('[data-qid]');
+                                                const qid = el.getAttribute('data-qid') || (qEl ? qEl.getAttribute('data-qid') : '') || '';
+                                                const id = el.id || el.getAttribute('data-id') || qid || suid;
                                                 const img = el.querySelector('img');
                                                 const src = img ? (img.getAttribute('src') || '') : '';
                                                 let sender = '';
@@ -1598,7 +1726,10 @@ class ZaloCollector:
                                             )
                                         ):
                                             break
-                                        extra_msg_time = parse_zalo_message_time(extra_time_str or extra_text, reference_dt=chat_ref_dt)
+                                        extra_msg_time = (
+                                            self._extract_dom_epoch_time(extra_dom_id)
+                                            or parse_zalo_message_time(extra_time_str or extra_text, reference_dt=chat_ref_dt)
+                                        )
                                         extra_meta = {
                                             "sender": extra_sender or "Thành viên nhóm",
                                             "_msg_time": extra_msg_time,
@@ -1796,6 +1927,8 @@ class ZaloCollector:
                         for message in messages_to_process:
                             message.pop("_bubble_index", None)
                             message.pop("_msg_time", None)
+                            message.pop("_sender_uid", None)
+                            message.pop("_grouped_with_prev", None)
                             message_key = (group_name, message["raw_text"])
                             if (
                                 _retry_only is not None

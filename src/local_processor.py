@@ -167,6 +167,27 @@ def is_sales_push_notice(raw_text: str) -> bool:
     return False
 
 
+def is_onboarding_or_policy_notice(raw_text: str) -> bool:
+    """Nhận diện tin ghim hướng dẫn CTV mới, nội quy nhóm, form dẫn khách, quy định hoa hồng."""
+    if not raw_text:
+        return False
+    clean = raw_text.replace("\xa0", " ")
+    norm = _normalize(clean)
+    has_guide_kw = bool(
+        re.search(
+            r"(?:ctv\s+phai\s+doc|ctv\s+moi\s+chua\s+biet\s+lam|cac\s+luu\s+y\s+can\s+thiet\s+khi\s+sale|"
+            r"form\s+dan\s+khach|quy\s+dinh\s+nhom|noi\s+quy\s+nhom|chinh\s+sach\s+thuong\s+\d+|"
+            r"muc\s+.*\s+ben\s+3mhome)",
+            norm,
+        )
+    )
+    if has_guide_kw:
+        has_real_addr = bool(re.search(r"\b(?:dia\s+chi|ngach|ngo)\s*[:\-]?\s*\d", norm))
+        if not has_real_addr:
+            return True
+    return False
+
+
 def is_master_lease_solicitation(raw_text: str) -> bool:
     """Kiểm tra tin nhắn tìm thầu tòa nhà, hỏi thầu cả tòa, thuê lại nguyên tòa (không phải tin cho thuê phòng)."""
     if not raw_text:
@@ -200,15 +221,22 @@ def is_ignorable_message(raw_text: str) -> bool:
         return True
     if is_master_lease_solicitation(raw_text):
         return True
+    if is_onboarding_or_policy_notice(raw_text):
+        return True
 
     # Normalise whitespace & non‑breaking spaces
     raw_text = raw_text.replace("\xa0", " ")
     normalized = _normalize(raw_text)
-    # Remove explicit "đã thu hồi" notices
+    # Remove explicit "đã thu hồi" notices (kể cả khi đầu dòng có tên người gửi như 'Phan Anh Vũ Tin nhắn đã được thu hồi')
     recalled_notice = re.compile(r"\b(?:(?:tin nhan)(?: nay)?\s+)?da\s+(?:(?:duoc|bi)\s+)?thu hoi\b")
     remaining = recalled_notice.sub(" ", normalized)
     if remaining != normalized:
-        return not any(char.isalnum() for char in remaining)
+        rem_clean = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", remaining)
+        rem_words = [w for w in rem_clean.split() if any(c.isalnum() for c in w) and w != "a"]
+        if not rem_words:
+            return True
+        if len(rem_words) <= 5 and not any(any(c.isdigit() for c in w) for w in rem_words):
+            return True
 
     # ------------------------------------------------------------
     # Early detection of pure reaction / emoji / sender-only bubbles

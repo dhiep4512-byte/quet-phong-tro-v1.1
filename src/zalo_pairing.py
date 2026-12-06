@@ -41,6 +41,7 @@ from src.local_processor import (
     is_group_invite_message,
     is_ignorable_message,
     is_master_lease_solicitation,
+    is_onboarding_or_policy_notice,
     is_out_of_stock_message,
     is_sales_push_notice,
     is_sender_metadata_message,
@@ -408,14 +409,43 @@ def _normalize_message_text(text: str) -> str:
     return " ".join(" ".join(lines).split()).casefold()
 
 
+def _extract_sender_uid_token(msg: Dict[str, Any]) -> str:
+    uid = str(msg.get("_sender_uid") or msg.get("sender_uid") or "").strip()
+    if uid:
+        return uid.casefold()
+    s = str(msg.get("sender") or "").strip().casefold()
+    if s.startswith("uid:"):
+        return s
+    return ""
+
+
 def _is_sender_compatible(target_msg: Dict[str, Any], candidate_msg: Dict[str, Any]) -> bool:
-    """Kiểm tra hai bubble có tương thích người gửi không (nếu có thông tin người gửi rõ ràng)."""
+    """Kiểm tra hai bubble có tương thích người gửi không (ưu tiên đối chiếu sender_uid nếu cả hai đều có)."""
+    u1 = _extract_sender_uid_token(target_msg)
+    u2 = _extract_sender_uid_token(candidate_msg)
+    if u1 and u2:
+        return u1 == u2
     s1 = _normalize_message_text(target_msg.get("sender", ""))
     s2 = _normalize_message_text(candidate_msg.get("sender", ""))
     generic = {"", "thành viên nhóm", "zalo", "người dùng"}
+    if s1.startswith("uid:") or s2.startswith("uid:"):
+        # Một bên có uid:xxx, bên kia là tên hiển thị (do tin gộp không có avatar) -> cho phép nếu một bên chưa có uid
+        if not u1 or not u2:
+            return True
     if s1 in generic or s2 in generic:
         return True
     return s1 == s2
+
+
+def _has_confirmed_same_sender(msg_a: Dict[str, Any], msg_b: Dict[str, Any]) -> bool:
+    u1 = _extract_sender_uid_token(msg_a)
+    u2 = _extract_sender_uid_token(msg_b)
+    if u1 and u2 and u1 == u2:
+        return True
+    s1 = _normalize_message_text(msg_a.get("sender", ""))
+    s2 = _normalize_message_text(msg_b.get("sender", ""))
+    generic = {"", "thành viên nhóm", "zalo", "người dùng"}
+    return bool(s1 not in generic and s2 not in generic and s1 == s2)
 
 
 def _has_shared_listing_identity(msg_a: Dict[str, Any], msg_b: Dict[str, Any]) -> bool:
@@ -442,11 +472,12 @@ def _is_time_compatible(
     if _has_shared_listing_identity(target_msg, candidate_msg):
         return True
     if max_gap_minutes is None:
-        s1 = _normalize_message_text(target_msg.get("sender", ""))
-        s2 = _normalize_message_text(candidate_msg.get("sender", ""))
-        generic = {"", "thành viên nhóm", "zalo", "người dùng"}
-        if s1 not in generic and s2 not in generic and s1 == s2:
-            max_gap_minutes = 8
+        if _has_confirmed_same_sender(target_msg, candidate_msg):
+            if candidate_msg.get("_grouped_with_prev") or target_msg.get("_grouped_with_prev"):
+                # Các bubble nằm trong cùng cụm gộp trực tiếp của Zalo (không có avatar mới xen giữa) -> cho phép tới 35 phút khi tải video/album nặng
+                max_gap_minutes = 35
+            else:
+                max_gap_minutes = 10
         else:
             max_gap_minutes = 2
     if direction == "following":
@@ -470,6 +501,7 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
         or is_master_lease_solicitation(text)
         or is_group_invite_message(text)
         or is_sales_push_notice(text)
+        or is_onboarding_or_policy_notice(text)
     ):
         # Ngoại trừ tin hô hào trích dẫn chính mã/địa chỉ đang gom ảnh (call-to-action cuối bài)
         norm_text = _normalize_message_text(text)
@@ -534,7 +566,10 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
     # 5. Tin nhắn có mô tả giá + loại phòng/diện tích riêng (>= 25 ký tự) không phải nhãn trục ngắn
     is_short_axis = bool(
         len(norm_text) <= 65
-        and re.match(r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+)\b", norm_text)
+        and (
+            re.match(r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+)\b", norm_text)
+            or re.fullmatch(r"\d{3,4}[a-z]?(?:\s*[-–:]\s*\d+(?:[.,]\d+)?\s*(?:tr|triệu|trieu|k))?", norm_text)
+        )
     )
     if not is_short_axis and len(norm_text) >= 25:
         has_price_signal = bool(re.search(r"\b\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr)\b", norm_text))
@@ -774,11 +809,49 @@ def _is_group_in_set(group_name: str, group_set: set) -> bool:
     return False
 
 
+def _propagate_grouped_senders(messages: List[Dict[str, Any]], is_preceding: bool = False) -> None:
+    """Trong Zalo Web, các bubble liên tiếp của cùng 1 người gửi được gộp vào cùng cụm (.chat-item không lặp lại tên/avatar).
+    Lan truyền tên người gửi và _sender_uid cho các bubble gộp kế tiếp để kiểm tra sender/time chính xác."""
+    generic = {"", "thành viên nhóm", "zalo", "người dùng"}
+    last_name = ""
+    last_uid = ""
+    for msg in messages:
+        raw_s = str(msg.get("sender") or "").strip()
+        norm_s = _normalize_message_text(raw_s)
+        cur_uid = str(msg.get("_sender_uid") or msg.get("sender_uid") or "").strip()
+        if not cur_uid and norm_s.startswith("uid:"):
+            cur_uid = norm_s
+        has_explicit_name = norm_s not in generic and not norm_s.startswith("uid:")
+        if has_explicit_name:
+            # Nếu đổi sang tên người gửi khác (và không có uid trùng), cập nhật cả tên lẫn uid
+            if last_name and _normalize_message_text(last_name) != norm_s and not cur_uid:
+                last_uid = ""
+            last_name = raw_s
+            if cur_uid:
+                last_uid = cur_uid
+        elif cur_uid:
+            if last_uid and cur_uid != last_uid:
+                last_name = ""
+            last_uid = cur_uid
+            if last_name and norm_s in generic | {cur_uid.casefold()}:
+                msg["sender"] = last_name
+        elif msg.get("_grouped_with_prev") or msg.get("grouped_with_prev"):
+            # Chỉ kế thừa khi DOM xác nhận bubble này nằm trong cụm tin gộp liền kề (không tự gán bừa cho generic sender độc lập)
+            if last_name and norm_s in generic:
+                msg["sender"] = last_name
+            if last_uid and not msg.get("_sender_uid"):
+                msg["_sender_uid"] = last_uid
+        if last_uid and not msg.get("_sender_uid") and cur_uid == last_uid:
+            msg["_sender_uid"] = last_uid
+
+
 def _prepare_group_messages(
     group_name: str,
     messages: List[Dict[str, Any]],
 ) -> tuple:
-    if _is_group_in_set(group_name, _get_effective_preceding_groups()):
+    is_prec = _is_group_in_set(group_name, _get_effective_preceding_groups())
+    _propagate_grouped_senders(messages, is_preceding=is_prec)
+    if is_prec:
         return _attach_preceding_images(messages)
     # Mọi nhóm khác mặc định dùng _attach_following_images (có hỗ trợ ghép cả trước lẫn sau)
     return _attach_following_images(messages, group_name=group_name)
@@ -866,7 +939,7 @@ def _pair_page_images_with_messages(
         b_idx = rec.get("bubble_index")
         if b_idx is None:
             continue
-        for k in (rec.get("bubble_key"), rec.get("scan_uid")):
+        for k in (rec.get("bubble_key"), rec.get("qid"), f"id:{rec.get('qid')}" if rec.get("qid") else "", rec.get("scan_uid")):
             if k:
                 record_by_key[k] = b_idx
 
@@ -893,9 +966,16 @@ def _pair_page_images_with_messages(
                 nearest_index = max(previous_room_indices)
                 if bubble_index - nearest_index <= max_bubble_gap:
                     target_candidate = room_by_index[nearest_index]
+                    rec_meta = {
+                        "sender": record.get("sender", ""),
+                        "_sender_uid": record.get("sender_uid", ""),
+                        "_grouped_with_prev": bool(record.get("grouped_with_prev")),
+                        "_msg_time": record.get("msg_time"),
+                        "raw_text": record.get("raw_text", ""),
+                    }
                     if (
-                        not _is_sender_compatible(target_candidate, {"sender": record.get("sender", "")})
-                        or not _is_time_compatible(target_candidate, {"_msg_time": record.get("msg_time"), "raw_text": record.get("raw_text", "")}, direction="following")
+                        not _is_sender_compatible(target_candidate, rec_meta)
+                        or not _is_time_compatible(target_candidate, rec_meta, direction="following")
                     ):
                         return None
                     has_boundary = False
@@ -925,8 +1005,8 @@ def _pair_page_images_with_messages(
                                 or (b_rec.get("is_sticker_separator") and (len(target_candidate.get("images", [])) > 0 or _is_group_in_set(group_name, STICKER_SEPARATOR_GROUPS)))
                                 or b_rec.get("is_duplicate")
                                 or has_real_text_gap
-                                or not _is_sender_compatible(target_candidate, {"sender": b_rec.get("sender", "")})
-                                or not _is_time_compatible(target_candidate, {"_msg_time": b_rec.get("msg_time"), "raw_text": b_rec.get("raw_text", "")}, direction="following")
+                                or not _is_sender_compatible(target_candidate, {"sender": b_rec.get("sender", ""), "_sender_uid": b_rec.get("sender_uid", "")})
+                                or not _is_time_compatible(target_candidate, {"sender": b_rec.get("sender", ""), "_sender_uid": b_rec.get("sender_uid", ""), "_grouped_with_prev": bool(b_rec.get("grouped_with_prev")), "_msg_time": b_rec.get("msg_time"), "raw_text": b_rec.get("raw_text", "")}, direction="following")
                                 or _is_different_listing_boundary(
                                     b_rec.get("raw_text", ""),
                                     target_candidate.get("raw_text", ""),
@@ -944,9 +1024,16 @@ def _pair_page_images_with_messages(
                 nearest_index = min(next_room_indices)
                 if nearest_index - bubble_index <= max_bubble_gap:
                     target_candidate = room_by_index[nearest_index]
+                    rec_meta = {
+                        "sender": record.get("sender", ""),
+                        "_sender_uid": record.get("sender_uid", ""),
+                        "_grouped_with_prev": bool(record.get("grouped_with_prev")),
+                        "_msg_time": record.get("msg_time"),
+                        "raw_text": record.get("raw_text", ""),
+                    }
                     if (
-                        not _is_sender_compatible(target_candidate, {"sender": record.get("sender", "")})
-                        or not _is_time_compatible(target_candidate, {"_msg_time": record.get("msg_time"), "raw_text": record.get("raw_text", "")}, direction="preceding")
+                        not _is_sender_compatible(target_candidate, rec_meta)
+                        or not _is_time_compatible(target_candidate, rec_meta, direction="preceding")
                     ):
                         return None
                     has_boundary = False
@@ -957,8 +1044,8 @@ def _pair_page_images_with_messages(
                                 (r_idx > bubble_index and b_rec.get("is_text_candidate"))
                                 or b_rec.get("is_boundary_only")
                                 or b_rec.get("is_duplicate")
-                                or not _is_sender_compatible(target_candidate, {"sender": b_rec.get("sender", "")})
-                                or not _is_time_compatible(target_candidate, {"_msg_time": b_rec.get("msg_time"), "raw_text": b_rec.get("raw_text", "")}, direction="preceding")
+                                or not _is_sender_compatible(target_candidate, {"sender": b_rec.get("sender", ""), "_sender_uid": b_rec.get("sender_uid", "")})
+                                or not _is_time_compatible(target_candidate, {"sender": b_rec.get("sender", ""), "_sender_uid": b_rec.get("sender_uid", ""), "_grouped_with_prev": bool(b_rec.get("grouped_with_prev")), "_msg_time": b_rec.get("msg_time"), "raw_text": b_rec.get("raw_text", "")}, direction="preceding")
                                 or _is_different_listing_boundary(
                                     b_rec.get("raw_text", ""),
                                     target_candidate.get("raw_text", ""),

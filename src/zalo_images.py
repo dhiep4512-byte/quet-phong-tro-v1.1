@@ -47,39 +47,71 @@ def _save_message_images(
                     'img, [style*="background-image"], [data-src], ' +
                     '[data-original], [data-lazy-src], [data-image], [data-url], ' +
                     '[data-origin-src], [data-orig], [data-hd], [data-download-url], source[srcset], ' +
-                    '.photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture';
+                    '.album__item, [data-component="photo"], .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture';
                 const messageSelector =
                     '.message-view, .chat-item, .card--text, ' +
-                    'div[id^="msg_"], .content-bubble, .chat-message';
+                    'div[id^="msg_"], div[id^="bb_msg_id_"], .content-bubble, .chat-message';
                 const rawNodes = Array.from(
                     document.querySelectorAll(messageSelector)
                 );
                 const messageNodes = rawNodes.filter((node) => {
                     if (node.classList && node.classList.contains('message-view')) {
                         const hasChildItems = node.querySelector(
-                            '.chat-item, div[id^="msg_"], .chat-message, .card--text, .content-bubble'
+                            '.chat-item, div[id^="msg_"], div[id^="bb_msg_id_"], .chat-message, .card--text, .content-bubble'
                         );
                         if (hasChildItems) return false;
                     }
                     // Nếu container chứa nhiều tin con độc lập (>1), bỏ cha để giữ từng tin con;
-                    // ngược lại nếu là node con nằm trong 1 tin đơn lẻ, bỏ node con để tránh trùng.
-                    const childMsgs = node.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                    // nếu .chat-item chứa đúng 1 .chat-message (hoặc bb_msg_id_), ưu tiên giữ node con có ID thực và bỏ vỏ .chat-item để tránh trùng.
+                    const childMsgs = node.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message[data-component="bubble-message"], .chat-message');
                     if (childMsgs.length > 1) return false;
+                    if (node.classList && node.classList.contains('chat-item') && childMsgs.length === 1) {
+                        return false;
+                    }
                     const parentBubble = node.parentElement
-                        ? node.parentElement.closest('.chat-item, div[id^="msg_"], .chat-message, .card--text')
+                        ? node.parentElement.closest('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message, .card--text')
                         : null;
                     if (parentBubble && rawNodes.includes(parentBubble)) {
-                        const siblingSubMsgs = parentBubble.querySelectorAll('.chat-item, div[id^="msg_"], .chat-message');
+                        const siblingSubMsgs = parentBubble.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message');
                         if (siblingSubMsgs.length <= 1) return false;
                     }
                     return true;
                 });
                 const messageNodeSet = new Set(messageNodes);
+
+                const isPlaceholderUrl = (u) => !u || u.startsWith('data:image/svg') || u.includes('R0lGODlhAQAB');
+                const isOutsideViewport = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > (window.innerHeight || 900);
+                };
+
+                // Zalo Web dùng IntersectionObserver với div[data-anchor-id] bên trong .album__item:
+                // khi ô chưa lọt vào viewport thì thẻ <img> chưa được gắn vào DOM!
+                const lazyTiles = Array.from(
+                    bubble.querySelectorAll('.album__item, [data-component="photo"], .photo-item, .picture-item, div.picture')
+                ).filter((tile) => {
+                    if (tile.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')) return false;
+                    return !tile.querySelector('img');
+                });
+                if (lazyTiles.length > 0) {
+                    for (const tile of lazyTiles) {
+                        try {
+                            tile.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                        } catch (e) {}
+                        await new Promise((resolve) => setTimeout(resolve, 45));
+                    }
+                    const mountDeadline = Date.now() + Math.min(2600, 600 + lazyTiles.length * 140);
+                    while (Date.now() < mountDeadline) {
+                        const allMounted = lazyTiles.every((tile) => !!tile.querySelector('img'));
+                        if (allMounted) break;
+                        await new Promise((resolve) => setTimeout(resolve, 70));
+                    }
+                }
+
+                // Re-query sau khi các ô album đã mount xong thẻ <img>
                 const elements = Array.from(
                     bubble.querySelectorAll(selector)
                 );
-
-                const isPlaceholderUrl = (u) => !u || u.startsWith('data:image/svg') || u.includes('R0lGODlhAQAB');
                 const needsLazyWait = elements.some((el) => {
                     if (el.tagName !== 'IMG') return false;
                     const u = (el.currentSrc || el.getAttribute('src') || '').trim();
@@ -93,11 +125,7 @@ def _save_message_images(
                     return !hasFallback && (isPlaceholderUrl(u) || !el.complete || el.naturalWidth === 0);
                 });
 
-                // Chỉ cuộn và chờ khi thực sự có thẻ <img> chưa nạp xong (tránh sleep vô ích trên ảnh đã nạp hoặc thẻ div)
-                const isOutsideViewport = (el) => {
-                    const r = el.getBoundingClientRect();
-                    return r.width === 0 || r.height === 0 || r.bottom < 0 || r.top > (window.innerHeight || 900);
-                };
+                // Chỉ cuộn và chờ khi thực sự có thẻ <img> chưa nạp xong
                 if (needsLazyWait) {
                     for (const el of elements) {
                         if (el.tagName === 'IMG' && isOutsideViewport(el)) {
@@ -106,7 +134,7 @@ def _save_message_images(
                             } catch (e) {}
                         }
                     }
-                    const deadline = Date.now() + (elements.length > 2 ? 2000 : 1200);
+                    const deadline = Date.now() + (elements.length > 2 ? 2200 : 1200);
                     while (Date.now() < deadline) {
                         const allReady = elements.every((el) => {
                             if (el.tagName !== 'IMG') return true;
@@ -172,11 +200,13 @@ def _save_message_images(
                                     sourceBubbleIndex = ancestorIndex;
                                 }
                                 if (!sourceBubbleKey) {
+                                    const qidChild = ancestor.querySelector('[data-qid]');
                                     sourceBubbleKey =
-                                        ancestor.getAttribute('data-zalo-scan-uid') ||
                                         ancestor.id ||
                                         ancestor.getAttribute('data-id') ||
                                         ancestor.getAttribute('data-qid') ||
+                                        (qidChild ? qidChild.getAttribute('data-qid') : '') ||
+                                        ancestor.getAttribute('data-zalo-scan-uid') ||
                                         '';
                                 }
                                 const text = (ancestor.innerText || '').trim();
