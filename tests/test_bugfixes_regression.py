@@ -2340,6 +2340,36 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertEqual([i["path"] for i in paired[0]["images"]], ["orphan_1.jpg", "orphan_2.jpg"])
         self.assertEqual(unmatched, [])
 
+    def test_nearby_stops_before_services_furniture_and_notes(self):
+        from src.local_processor import _extract_listing_details
+
+        raw = (
+            "Mã: A215_24LEQUYDON\n"
+            "Địa chỉ: Lê Quý Đôn - Hai Bà Trưng\n"
+            "Gần:\n"
+            "Trục đường Lê Quý Đôn / Lò Đúc: 100m\n"
+            "Bệnh viện 108: 400m\n"
+            "LƯU Ý\n"
+            "Thanh toán 1 cọc 1 - HĐ 12 tháng\n"
+            "Nội thất cơ bản: thang máy, giường, tủ\n"
+            "Điện 4k3 nước 150k wifi 100k/p\n"
+        )
+        details = _extract_listing_details(raw, "Lê Quý Đôn - Hai Bà Trưng")
+        self.assertEqual(
+            details["nearby"],
+            "Trục đường Lê Quý Đôn / Lò Đúc: 100m; Bệnh viện 108: 400m",
+        )
+
+    def test_extract_address_ignores_uu_diem_vi_tri_promo_line(self):
+        from src.local_processor import _extract_address
+
+        raw = (
+            "ƯU ĐIỂM VỊ TRÍ: CỰC ĐẸP Ô TÔ ĐUA TRƯỚC NHÀ GẦN HỒ GẦN NGOẠI GIAO ĐOÀN "
+            "ƯU TIÊN KHÁCH CÓ Ô TÔ có nhiều bãi xe quanh đây\n"
+            "Giá: 7.5 triệu/tháng\n"
+        )
+        self.assertEqual(_extract_address(raw), "")
+
 
 if __name__ == "__main__":
     unittest.main()

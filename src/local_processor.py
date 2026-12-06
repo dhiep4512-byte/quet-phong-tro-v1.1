@@ -709,6 +709,8 @@ def _extract_address(raw_text: str) -> str:
 
     # 3. Fallback: Tiền tố 'vị trí' (thường dùng khi tin không ghi rõ số nhà)
     for line in raw_text.splitlines():
+        if re.search(r"ưu\s*điểm\s*vị\s*trí|uu\s*diem\s*vi\s*tri", line, re.IGNORECASE):
+            continue
         match = re.search(rf"(?:vị\s*trí|vi\s*tri)\s*[:\-]\s*(.+)", line, re.IGNORECASE)
         if match:
             address = match.group(1).strip(" \t,;.-")
@@ -723,8 +725,13 @@ def _extract_address(raw_text: str) -> str:
                 maxsplit=1,
                 flags=re.IGNORECASE,
             )[0]
-            if address.strip(" \t,;.-"):
-                return address.strip(" \t,;.-")
+            address = address.strip(" \t,;.-")
+            if address and not re.search(
+                r"\b(?:cực\s*đẹp|siêu\s*đẹp|ưu\s*tiên|ô\s*tô\s*(?:đua|đỗ)|nhiều\s*bãi\s*xe)\b",
+                address,
+                re.IGNORECASE,
+            ):
+                return address
 
     # 4. Fallback: Dòng bắt đầu bằng icon địa điểm (🏠, 🏡, 📍, 🏢, ⛳, 🏩) kèm số nhà / đường / quận
     for line in raw_text.splitlines():
@@ -1277,27 +1284,44 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
     )
     foreign_positive = _accepts_foreigners(raw_text)
     nearby = ""
+    _nearby_stop_re = re.compile(
+        r"^(?:khong|ko|nhan|dia chi|gia|dien|nuoc|mang|wifi|net|"
+        r"dich vu|dvc|pdv|dv|phong|trong|lien he|lh|ma|xe|thang may|"
+        r"noi that|giuong|tu |ban |sofa|dieu hoa|nong lanh|may giat|may say|"
+        r"loai phong|dien tich|dt\b|tang\b|luu y|thanh toan|coc\b|"
+        r"hop dong|hd\b|nguoi o|toi da|khach nuoc ngoai|pet\b|thu cung|"
+        r"pccc|khoa van tay|gio giac|chung chu|bai xe|bai o to|cho de xe|"
+        r"uu diem|tien ich|mo ta|ghi chu|chi tiet|thong tin|strong\b)"
+    )
     lines = raw_text.splitlines()
     for index, line in enumerate(lines):
         if re.match(r"^\W*gần\b", line, re.IGNORECASE):
             items = []
             tail = re.sub(r"^\W*gần\b[^:：]*[:：]?", "", line, flags=re.IGNORECASE).strip()
             if tail:
-                items.append(tail)
+                clean_tail = re.sub(r"^\W+", "", tail).strip()
+                if clean_tail and not _nearby_stop_re.match(_normalize(clean_tail)):
+                    items.append(tail)
             next_index = index + 1
             while next_index < len(lines):
                 continuation = lines[next_index].strip()
                 if not continuation:
                     next_index += 1
                     continue
-                normalized_continuation = _normalize(continuation)
-                if re.match(
-                    r"^(?:khong|ko|nhan|dia chi|gia|dien|nuoc|mang|"
-                    r"dich vu|phong|trong|lien he|ma|xe|thang may)\b",
-                    normalized_continuation,
+                clean_cont = re.sub(r"^\W+", "", continuation).strip()
+                normalized_continuation = _normalize(clean_cont)
+                if (
+                    not clean_cont
+                    or _nearby_stop_re.match(normalized_continuation)
+                    or re.search(
+                        r"\b(?:thanh toan|luu y|noi that|dich vu|hop dong|dvc\b|wifi\s*\d|dien\s*\d|nuoc\s*\d)\b",
+                        normalized_continuation,
+                    )
                 ):
                     break
-                items.append(re.sub(r"^\W+", "", continuation).strip())
+                items.append(clean_cont)
+                if len(items) >= 8 or sum(len(x) for x in items) >= 250:
+                    break
                 next_index += 1
             nearby = "; ".join(items)
             break

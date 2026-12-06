@@ -1134,14 +1134,14 @@ with tab3:
             st.caption(f"Đang hiển thị 200 / {len(table_data)} phòng mới nhất (tải file CSV bên dưới để xem toàn bộ).")
         headers = list(display_rows[0].keys())
         header_html = "".join(
-            f"<th style='text-align:left;padding:10px;background:#f1f5f9;color:#0f172a;font-weight:700;font-size:13px;border-bottom:2px solid #cbd5e1;white-space:nowrap;'>"
+            f"<th style='text-align:left;padding:10px;background:#f1f5f9;color:#0f172a;font-weight:700;font-size:13px;border-bottom:2px solid #cbd5e1;white-space:nowrap;{'min-width:360px;' if header == 'Gần' else ''}'>"
             f"{html.escape(header)}</th>"
             for header in headers
         )
         rows_html = "".join(
             f"<tr style='background:{'#ffffff' if idx % 2 == 0 else '#f8fafc'};'>"
             + "".join(
-                f"<td style='padding:8px 10px;border-top:1px solid #e2e8f0;color:#1e293b;font-size:13px;'>"
+                f"<td style='padding:8px 10px;border-top:1px solid #e2e8f0;color:#1e293b;font-size:13px;{'min-width:360px;' if header == 'Gần' else ''}'>"
                 f"{html.escape(str(row[header]))}</td>"
                 for header in headers
             )
