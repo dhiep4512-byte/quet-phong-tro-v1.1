@@ -412,6 +412,17 @@ with tab1:
 
             with st.spinner("Đang quét và lưu từng tin nhắn..."):
                 try:
+                    import importlib
+                    import src.local_processor as _lp_mod
+                    import src.zalo_pairing as _zp_mod
+                    import src.zalo_images as _zi_mod
+                    import src.zalo_collector as _zc_mod
+
+                    importlib.reload(_lp_mod)
+                    importlib.reload(_zp_mod)
+                    importlib.reload(_zi_mod)
+                    importlib.reload(_zc_mod)
+                    ZaloCollector = _zc_mod.ZaloCollector
                     collector = ZaloCollector(headless=config.get("zalo_headless", False))
                     groups = config.get("zalo_target_groups", [])
                     msgs = collector.scan_group_messages(

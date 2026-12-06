@@ -629,13 +629,17 @@ def _attach_preceding_images(
             continue
         message = dict(source_message)
         if not message.get("_is_text_candidate", False):
-            if message.get("images") or message.get("image_errors"):
-                pending_messages.append(message)
-            elif _is_different_listing_boundary(
-                message.get("raw_text", ""),
-                pending_messages[-1].get("raw_text", "") if pending_messages else "__listing__",
-            ):
-                if pending_messages:
+            if pending_messages:
+                last_p = pending_messages[-1]
+                if (
+                    not _is_sender_compatible(last_p, message)
+                    or (
+                        not message.get("_grouped_with_prev")
+                        and isinstance(last_p.get("_msg_time"), datetime)
+                        and isinstance(message.get("_msg_time"), datetime)
+                        and abs((message["_msg_time"] - last_p["_msg_time"]).total_seconds()) > 300
+                    )
+                ):
                     unmatched = _unmatched_image_message(
                         pending_messages[0].get("group_name", ""),
                         pending_messages,
@@ -643,6 +647,61 @@ def _attach_preceding_images(
                     if unmatched:
                         unmatched_messages.append(unmatched)
                     pending_messages = []
+            if message.get("images") or message.get("image_errors"):
+                # Ở nhóm PRECEDING, nếu vừa ghép xong Phòng A và bubble kế tiếp là ảnh/video lẻ của cùng sender_uid
+                # gửi bổ sung ngay lập tức (<= 90s và cùng cụm gộp hoặc trùng mã phòng), gom luôn vào Phòng A.
+                if (
+                    paired_messages
+                    and not pending_messages
+                    and _has_confirmed_same_sender(paired_messages[-1], message)
+                    and (
+                        message.get("_grouped_with_prev")
+                        or _has_shared_listing_identity(paired_messages[-1], message)
+                    )
+                    and _is_time_compatible(paired_messages[-1], message, direction="following", max_gap_minutes=2)
+                    and (
+                        not isinstance(paired_messages[-1].get("_msg_time"), datetime)
+                        or not isinstance(message.get("_msg_time"), datetime)
+                        or (message["_msg_time"] - paired_messages[-1]["_msg_time"]).total_seconds() <= 90
+                    )
+                    and not _is_different_listing_boundary(
+                        message.get("raw_text", ""),
+                        paired_messages[-1].get("raw_text", ""),
+                    )
+                ):
+                    paired_messages[-1]["images"] = _dedupe_images(
+                        paired_messages[-1].get("images", []) + message.get("images", []),
+                        max_images=max_images,
+                    )
+                    paired_messages[-1]["image_errors"] = list(dict.fromkeys(
+                        paired_messages[-1].get("image_errors", []) + message.get("image_errors", [])
+                    ))
+                    continue
+                pending_messages.append(message)
+            else:
+                norm_gap_text = _normalize_message_text(message.get("raw_text", ""))
+                is_short_label = (
+                    len(norm_gap_text) <= 65
+                    and bool(re.match(r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+|video|clip|ảnh)\b", norm_gap_text))
+                )
+                is_non_listing_gap = (
+                    len(norm_gap_text) >= 25
+                    and not is_short_label
+                    and not _is_image_attachment_metadata(message.get("raw_text", ""))
+                    and bool(_strip_reaction_tokens(message.get("raw_text", "")))
+                )
+                if is_non_listing_gap or _is_different_listing_boundary(
+                    message.get("raw_text", ""),
+                    (pending_messages[-1].get("raw_text") or "__listing__") if pending_messages else "__listing__",
+                ):
+                    if pending_messages:
+                        unmatched = _unmatched_image_message(
+                            pending_messages[0].get("group_name", ""),
+                            pending_messages,
+                        )
+                        if unmatched:
+                            unmatched_messages.append(unmatched)
+                        pending_messages = []
             continue
 
         valid_pending = []
@@ -726,9 +785,21 @@ def _attach_following_images(
     current_target = None
     previous_target = None
     last_attached_time = None
+    leading_orphan_images = []
     is_sticker_separator_group = bool(
         group_name and _is_group_in_set(group_name, STICKER_SEPARATOR_GROUPS)
     )
+
+    def _flush_leading_orphans():
+        if not leading_orphan_images:
+            return
+        unmatched = _unmatched_image_message(
+            leading_orphan_images[0].get("group_name", group_name),
+            leading_orphan_images,
+        )
+        if unmatched:
+            unmatched_messages.append(unmatched)
+        leading_orphan_images.clear()
 
     for source_message in messages:
         if source_message.get("_is_sticker_separator"):
@@ -740,11 +811,17 @@ def _attach_following_images(
                 last_attached_time = None
             continue
         if source_message.get("_is_boundary_only"):
+            _flush_leading_orphans()
             current_target = None
             previous_target = None
             last_attached_time = None
             continue
         if source_message.get("_is_sender_marker"):
+            if leading_orphan_images and (
+                not _is_sender_compatible(leading_orphan_images[-1], source_message)
+                or not _is_time_compatible(source_message, leading_orphan_images[-1], direction="preceding")
+            ):
+                _flush_leading_orphans()
             if current_target is not None and (
                 not _is_sender_compatible(current_target, source_message)
                 or not _is_time_compatible(current_target, source_message, direction="following")
@@ -757,6 +834,28 @@ def _attach_following_images(
         message["images"] = list(source_message.get("images", []))
         message["image_errors"] = list(source_message.get("image_errors", []))
         if message.get("_is_text_candidate", False):
+            if leading_orphan_images and not message.get("images"):
+                valid_orphans = [
+                    orp for orp in leading_orphan_images
+                    if (
+                        _has_confirmed_same_sender(message, orp)
+                        and _is_time_compatible(message, orp, direction="preceding", max_gap_minutes=3)
+                        and not _is_different_listing_boundary(orp.get("raw_text", ""), message.get("raw_text", ""))
+                    )
+                ]
+                if len(valid_orphans) == len(leading_orphan_images):
+                    message["images"] = _dedupe_images(
+                        [img for orp in valid_orphans for img in orp.get("images", [])] + message["images"],
+                        max_images=max_images,
+                    )
+                    message["image_errors"] = list(dict.fromkeys(
+                        [err for orp in valid_orphans for err in orp.get("image_errors", [])] + message["image_errors"]
+                    ))
+                    leading_orphan_images.clear()
+                else:
+                    _flush_leading_orphans()
+            else:
+                _flush_leading_orphans()
             previous_target = current_target
             paired_messages.append(message)
             current_target = paired_messages[-1]
@@ -821,12 +920,16 @@ def _attach_following_images(
                     previous_target["image_errors"] + message["image_errors"]
                 ))
             else:
-                unmatched = _unmatched_image_message(
-                    message.get("group_name", ""),
-                    [message],
-                )
-                if unmatched:
-                    unmatched_messages.append(unmatched)
+                if previous_target is None and current_target is None:
+                    leading_orphan_images.append(message)
+                else:
+                    unmatched = _unmatched_image_message(
+                        message.get("group_name", ""),
+                        [message],
+                    )
+                    if unmatched:
+                        unmatched_messages.append(unmatched)
+    _flush_leading_orphans()
     for m in paired_messages:
         if not m.get("images") and not m.get("image_errors"):
             _safe_print(f"[WARN] Text candidate '{m.get('raw_text','').splitlines()[0][:30]}…' có thể thiếu ảnh.")
@@ -989,14 +1092,29 @@ def _prepare_group_messages(
 
 
 def _has_multiple_listing_addresses(raw_text: str) -> bool:
-    addresses = {
-        " ".join(match.split()).casefold()
-        for match in re.findall(
-            r"(?im)^\s*.*?địa\s*chỉ\s*:\s*(.+?)\s*$",
-            str(raw_text or "").replace("\xa0", " "),
-        )
-    }
-    return len(addresses) > 1
+    raw_clean = str(raw_text or "").replace("\xa0", " ")
+    raw_addresses = re.findall(
+        r"(?im)^\s*.*?địa\s*chỉ\s*:\s*(.+?)\s*$",
+        raw_clean,
+    )
+    normalized_addrs = []
+    for match in raw_addresses:
+        # Cắt bỏ phần trường thông tin khác nếu bị dính trên cùng dòng (do quote hoặc copy)
+        trimmed = re.split(
+            r"(?:⏰|💰|🎍|❣|🛑|⏩|✅|❌|🌹|🌷|_{3,}|\b(?:check\s*in|trống|giá|phòng)\s*:?)",
+            match,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+        norm = " ".join(re.sub(r"[-–—,/]+", " ", trimmed).split()).casefold()
+        if len(norm) >= 4:
+            normalized_addrs.append(norm)
+    distinct = []
+    for addr in normalized_addrs:
+        if any(addr in existing or existing in addr for existing in distinct):
+            continue
+        distinct.append(addr)
+    return len(distinct) > 1
 
 
 def _separate_ambiguous_listing_images(

@@ -842,13 +842,14 @@ class ZaloCollector:
                                             }
                                             const rawText = skip ? '' : (el.innerText || '').trim();
                                             let nonQuoteText = rawText;
-                                            if (!skip && el.querySelector('[class*="quote"], .quote-banner, .quote-content')) {
+                                            const quoteSel = '[class*="quote"], .quote-banner, .quote-content, [data-component*="quote"]';
+                                            if (!skip && el.querySelector(quoteSel)) {
                                                 const parts = [];
                                                 const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
                                                 let n;
                                                 while ((n = walker.nextNode())) {
                                                     const p = n.parentElement;
-                                                    if (p && p.closest('[class*="quote"], .quote-banner, .quote-content')) continue;
+                                                    if (p && p.closest(quoteSel)) continue;
                                                     const t = (n.nodeValue || '').trim();
                                                     if (t) parts.push(t);
                                                 }
@@ -867,7 +868,8 @@ class ZaloCollector:
                                                     }
                                                 }
                                             }
-                                            const imgEls = skip ? [] : Array.from(el.querySelectorAll('img'));
+                                            const isInsideQuote = (node) => !!(node && node.closest && node.closest(quoteSel));
+                                            const imgEls = skip ? [] : Array.from(el.querySelectorAll('img')).filter(im => !isInsideQuote(im));
                                             const isStickerOnlyImg = (im) => {
                                                 const s = (im.getAttribute('src') || im.getAttribute('data-src') || '').toLowerCase();
                                                 return s.includes('sticker') || s.includes('stc-chat.zdn.vn') || s.includes('/api/emoticon/');
@@ -879,7 +881,9 @@ class ZaloCollector:
                                             };
                                             const contentImgs = imgEls.filter(im => !isStickerOnlyImg(im) && !isAvatarOrIcon(im));
                                             const rawPhotoContainers = skip ? [] : Array.from(el.querySelectorAll('.album__item, .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture')).filter(
-                                                pc => !pc.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')
+                                                pc => !isInsideQuote(pc)
+                                                    && !pc.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')
+                                                    && !(pc.querySelector('video, [class*="video"]') && !pc.querySelector('img'))
                                             );
                                             const photoContainers = rawPhotoContainers;
                                             const hasSticker = !skip && (
@@ -1229,9 +1233,18 @@ class ZaloCollector:
                                     need_media_scan = (not use_dom_snapshot) or bool(snap.get("hasMedia")) or (is_media_from_idb and not is_sticker_from_idb)
 
                                     active_bubble = bubble
-                                    if (need_expand_check or need_media_scan) and use_dom_snapshot and scan_uid:
-                                        pinned = page.locator(f'[data-zalo-scan-uid="{scan_uid}"]').first
-                                        if pinned.count() > 0:
+                                    if (need_expand_check or need_media_scan) and use_dom_snapshot:
+                                        pinned = None
+                                        snap_uid_val = str(snap.get("uid") or "")
+                                        if snap_uid_val.startswith(("bb_msg_id_", "msg_")):
+                                            id_loc = page.locator(f'#{snap_uid_val}').first
+                                            if id_loc.count() > 0:
+                                                pinned = id_loc
+                                        if pinned is None and scan_uid:
+                                            suid_loc = page.locator(f'[data-zalo-scan-uid="{scan_uid}"]').first
+                                            if suid_loc.count() > 0:
+                                                pinned = suid_loc
+                                        if pinned is not None:
                                             active_bubble = pinned
                                         elif active_bubble is None or hasattr(bubble, "wait_for"):
                                             # Node bị virtual scroll gỡ khỏi DOM trước khi đọc -> bỏ khỏi seen_bubble_keys để bước sau quét lại
@@ -1281,13 +1294,32 @@ class ZaloCollector:
                                             pass
 
                                     if has_expanded:
-                                        text = active_bubble.inner_text(timeout=3000).strip()
+                                        try:
+                                            expanded_non_quote = active_bubble.evaluate(
+                                                r"""(el) => {
+                                                    const quoteSel = '[class*="quote"], .quote-banner, .quote-content, [data-component*="quote"]';
+                                                    if (!el.querySelector(quoteSel)) return (el.innerText || '').trim();
+                                                    const parts = [];
+                                                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+                                                    let n;
+                                                    while ((n = walker.nextNode())) {
+                                                        const p = n.parentElement;
+                                                        if (p && p.closest(quoteSel)) continue;
+                                                        const t = (n.nodeValue || '').trim();
+                                                        if (t) parts.push(t);
+                                                    }
+                                                    return parts.join('\n');
+                                                }"""
+                                            )
+                                        except Exception:
+                                            expanded_non_quote = ""
+                                        text = (expanded_non_quote or active_bubble.inner_text(timeout=3000)).strip()
                                     elif not use_dom_snapshot and need_media_scan:
                                         # Trong fallback không có snapshot, đọc lại inner_text sau scroll để tránh lệch DOM
                                         post_text = active_bubble.inner_text().strip()
                                         text = post_text or pre_text
                                     else:
-                                        text = pre_text
+                                        text = non_quote_text or pre_text
                                     idb_from_uid = str((idb_record or {}).get("fromUid") or "").strip()
                                     sender_uid = self._extract_dom_sender_uid(
                                         snap.get("senderUid"),
@@ -1325,6 +1357,9 @@ class ZaloCollector:
                                             u for u in img_srcs
                                             if u and not u.startswith(("data:", "blob:")) and "R0lGODlhAQAB" not in u
                                         )
+                                        scanned_bubble_keys_with_media.add(bubble_key)
+                                        if scan_uid:
+                                            scanned_bubble_keys_with_media.add(scan_uid)
                                         bubble_records.append(
                                             {
                                                 "bubble_index": 0,
@@ -1457,13 +1492,17 @@ class ZaloCollector:
                                                     has_plus_overlay = True
                                                     plus_count = plus_eval
                                             expected_album_count = (
-                                                min(max_room_imgs, len(images) + plus_count)
+                                                min(max_room_imgs, (max(1, len(images) - 1) + plus_count) if len(images) >= 2 else (len(images) + plus_count))
                                                 if plus_count > 0
                                                 else max_room_imgs
                                             )
                                             if has_plus_overlay and len(images) < expected_album_count:
-                                                media_img = active_bubble.locator(".photo-item img, .picture-item img, .chat-image img, div.picture img").first
-                                                first_img = media_img if media_img.count() > 0 else active_bubble.locator("img").first
+                                                media_imgs_loc = active_bubble.locator(".photo-item img, .picture-item img, .chat-image img, div.picture img")
+                                                if media_imgs_loc.count() > 0:
+                                                    first_img = getattr(media_imgs_loc, "last", None) or media_imgs_loc.first
+                                                else:
+                                                    fallback_imgs_loc = active_bubble.locator("img")
+                                                    first_img = getattr(fallback_imgs_loc, "last", None) or fallback_imgs_loc.first
                                                 if first_img.count() > 0:
                                                     viewer_saved_scroll = None
                                                     try:

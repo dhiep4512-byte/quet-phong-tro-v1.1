@@ -2245,6 +2245,101 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertEqual(len(room_msgs), 1)
         self.assertIn("NEW99", room_msgs[0]["raw_text"])
 
+    def test_has_multiple_listing_addresses_ignores_same_address_with_inline_quote_fields(self):
+        from src.zalo_pairing import _has_multiple_listing_addresses
+
+        quoted_same_room = (
+            "Lan Gấu\n"
+            "Hh 40 Check in 1/9 🏡 Địa chỉ : Số 51 Ngõ 242 Đường Láng - Đống Đa ⏰ Trống : P602 , 302\n"
+            "Hh 40\n"
+            "🏡 Địa chỉ : Số 51 Ngõ 242 Đường Láng - Đống Đa\n"
+            "🎍 giá : 8tr5"
+        )
+        self.assertFalse(_has_multiple_listing_addresses(quoted_same_room))
+
+    def test_preceding_images_flushed_on_non_candidate_text_gap(self):
+        from src.zalo_pairing import _prepare_group_messages
+
+        base = datetime(2026, 12, 6, 20, 0, 0, tzinfo=VIETNAM_TIMEZONE)
+        messages = [
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Ngọc Ánh",
+                "_sender_uid": "uid:1001",
+                "_msg_time": base,
+                "raw_text": "",
+                "images": [{"path": "p1_a.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Ngọc Ánh",
+                "_sender_uid": "uid:1001",
+                "_msg_time": base + timedelta(seconds=10),
+                "raw_text": "Thông báo cập nhật bảng hàng chiều nay cho anh em CTV",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Ngọc Ánh",
+                "_sender_uid": "uid:1001",
+                "_msg_time": base + timedelta(seconds=20),
+                "raw_text": "",
+                "images": [{"path": "p2_a.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Ngọc Ánh",
+                "_sender_uid": "uid:1001",
+                "_msg_time": base + timedelta(seconds=25),
+                "raw_text": "Mã A999\n🏢 Địa chỉ : 123 Cầu Giấy\n💰 Giá : 5tr",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+        ]
+        paired, unmatched = _prepare_group_messages("Nguồn hàng 3m home (04)", messages)
+        self.assertEqual(len(paired), 1)
+        self.assertEqual([i["path"] for i in paired[0]["images"]], ["p2_a.jpg"])
+        self.assertEqual(len(unmatched), 1)
+        self.assertEqual([i["path"] for i in unmatched[0]["images"]], ["p1_a.jpg"])
+
+    def test_following_group_recovers_leading_orphan_images_from_same_sender(self):
+        from src.zalo_pairing import _prepare_group_messages
+
+        base = datetime(2026, 12, 6, 21, 0, 0, tzinfo=VIETNAM_TIMEZONE)
+        messages = [
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Lan Gấu",
+                "_sender_uid": "uid:2002",
+                "_msg_time": base,
+                "raw_text": "",
+                "images": [{"path": "orphan_1.jpg"}, {"path": "orphan_2.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Lan Gấu",
+                "_sender_uid": "uid:2002",
+                "_msg_time": base + timedelta(seconds=30),
+                "raw_text": "Hh 40\n🏡 Địa chỉ : 51 Ngõ 242 Đường Láng\n🎍 giá : 8tr5",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+        ]
+        paired, unmatched = _prepare_group_messages("NGUỒN HÀNG - LAN GẤU HOME", messages)
+        self.assertEqual(len(paired), 1)
+        self.assertEqual([i["path"] for i in paired[0]["images"]], ["orphan_1.jpg", "orphan_2.jpg"])
+        self.assertEqual(unmatched, [])
+
 
 if __name__ == "__main__":
     unittest.main()

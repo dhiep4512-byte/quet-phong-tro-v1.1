@@ -136,9 +136,11 @@ def _save_message_images(
                 // Zalo Web dùng IntersectionObserver với div[data-anchor-id] bên trong .album__item:
                 // khi ô chưa lọt vào viewport thì thẻ <img> chưa được gắn vào DOM (và có thể bị thu hồi khi cuộn qua ô khác)
                 const capturedTileData = new Map();
+                const isInsideQuote = (el) => !!(el && el.closest && el.closest('[class*="quote"], .quote-banner, .quote-content, [data-component*="quote"]'));
                 const lazyTiles = Array.from(
                     bubble.querySelectorAll('.album__item, [data-component="photo"], .photo-item, .picture-item, div.picture')
                 ).filter((tile) => {
+                    if (isInsideQuote(tile)) return false;
                     if (tile.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')) return false;
                     return !tile.querySelector('img');
                 });
@@ -184,10 +186,10 @@ def _save_message_images(
                     }
                 }
 
-                // Re-query sau khi các ô album đã mount xong thẻ <img>
+                // Re-query sau khi các ô album đã mount xong thẻ <img> (bỏ qua ảnh nằm trong khung quote)
                 const elements = Array.from(
                     bubble.querySelectorAll(selector)
-                );
+                ).filter((el) => !isInsideQuote(el));
                 const needsLazyWait = Date.now() < overallDeadline && elements.some((el) => {
                     if (el.tagName !== 'IMG' || capturedTileData.has(el)) return false;
                     const u = (el.currentSrc || el.getAttribute('src') || '').trim();
