@@ -54,6 +54,37 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+
+def _ensure_streamlit_ws_queue_capacity(min_capacity: int = 10000) -> None:
+    """Nâng giới hạn hàng đợi gửi WebSocket của Streamlit 1.67+ (mặc định 500 gói tin)
+    để hiển thị trọn vẹn danh sách hàng trăm phòng trong 1 lần quét mà không bị ngắt session ngầm."""
+    try:
+        import streamlit.web.server.starlette.starlette_server_config as _ssc
+        import streamlit.web.server.starlette.starlette_websocket as _sws
+
+        if getattr(_ssc, "WEBSOCKET_MAX_SEND_QUEUE_SIZE", 0) < min_capacity:
+            _ssc.WEBSOCKET_MAX_SEND_QUEUE_SIZE = min_capacity
+        if getattr(_sws, "WEBSOCKET_MAX_SEND_QUEUE_SIZE", 0) < min_capacity:
+            _sws.WEBSOCKET_MAX_SEND_QUEUE_SIZE = min_capacity
+    except Exception:
+        pass
+    try:
+        from streamlit import runtime as _st_runtime
+
+        if _st_runtime.exists():
+            rt = _st_runtime.get_instance()
+            session_mgr = getattr(rt, "_session_mgr", None)
+            if session_mgr is not None and hasattr(session_mgr, "list_active_sessions"):
+                for active_info in session_mgr.list_active_sessions():
+                    send_q = getattr(getattr(active_info, "client", None), "_send_queue", None)
+                    if send_q is not None and 0 < getattr(send_q, "_maxsize", 0) < min_capacity:
+                        send_q._maxsize = min_capacity
+    except Exception:
+        pass
+
+
+_ensure_streamlit_ws_queue_capacity(10000)
+
 # Custom CSS cho giao diện hiện đại, chuyên nghiệp
 st.markdown("""
 <style>
@@ -159,16 +190,34 @@ with st.sidebar:
 st.markdown('<div class="main-header">🏡 HỆ THỐNG TỰ ĐỘNG HÓA PHÒNG TRỌ</div>', unsafe_allow_html=True)
 st.markdown('<div class="sub-header">Tự động quét tin Zalo ➔ Bóc tách & Chuẩn hóa bằng AI ➔ Đẩy Google Sheets ➔ Viết content hấp dẫn & Đăng Facebook/Threads</div>', unsafe_allow_html=True)
 
-# Tabs
-tab1, tab2, tab3, tab4 = st.tabs([
-    "📊 Bàn Điều Khiển & Nhập Tin",
-    "✍️ Studio Duyệt & Đăng Bài",
-    "📋 Dữ Liệu Phòng Trọ",
-    "⚙️ Cài Đặt Hệ Thống"
-])
+def _fmt_session_label(s: dict) -> str:
+    raw = s.get("label") or s.get("started_at") or ""
+    try:
+        if "T" in raw or (len(raw) > 10 and "-" in raw[:10] and raw[4] == "-"):
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            raw = dt.astimezone(VIETNAM_TIMEZONE).strftime("%d/%m/%Y %H:%M")
+        elif len(raw) > 16:
+            raw = raw[:16]
+    except Exception:
+        pass
+    return f"{raw} ({s.get('rooms_count', 0)} phòng)"
+
+
+# Tabs (bật on_change="rerun" để chỉ render tab đang mở, tránh nghẽn WebSocket sau khi quét)
+tab1, tab2, tab3, tab4 = st.tabs(
+    [
+        "📊 Bàn Điều Khiển & Nhập Tin",
+        "✍️ Studio Duyệt & Đăng Bài",
+        "📋 Dữ Liệu Phòng Trọ",
+        "⚙️ Cài Đặt Hệ Thống",
+    ],
+    key="main_navigation_tabs",
+    on_change="rerun",
+)
 
 # ----------------- TAB 1: BÀN ĐIỀU KHIỂN & NHẬP TIN -----------------
-with tab1:
+if tab1.open is not False:
+  with tab1:
     stats = get_statistics()
     
     # 4 thẻ thống kê
@@ -476,6 +525,10 @@ with tab1:
                     
                     st.session_state["last_scan_messages"] = scan_stats.get("scanned", 0)
                     st.session_state["last_scan_rooms"] = scan_stats.get("success", 0)
+                    st.session_state["_saved_studio_session_id"] = current_scan_session_id
+                    st.session_state.pop("studio_session_filter", None)
+                    st.session_state["_saved_tab3_session_id"] = current_scan_session_id
+                    st.session_state.pop("tab3_session_filter", None)
                     metric_scanned.metric(
                         label="📥 Tin nhắn đã quét (1 lần quét)",
                         value=st.session_state["last_scan_messages"],
@@ -563,42 +616,52 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
                         st.warning(res.get("message", "Không thể xử lý tin nhắn."))
 
 # ----------------- TAB 2: STUDIO DUYỆT & ĐĂNG BÀI -----------------
-with tab2:
+if tab2.open is not False:
+  with tab2:
     st.subheader("✍️ Studio Biên Tập & Duyệt Bài Đăng (Facebook & Threads)")
     st.write("Xem lại bài viết theo mẫu cục bộ, chỉnh sửa câu chữ nếu cần và bấm đăng chỉ với 1 click.")
 
+    filter_choices = ["Tất cả", "Chờ duyệt / Bản nháp (draft)", "Đã đăng (posted)"]
+    saved_filter = st.session_state.get("_saved_studio_filter_status", filter_choices[0])
+    default_filter_idx = filter_choices.index(saved_filter) if saved_filter in filter_choices else 0
+
     col_filter, col_session = st.columns([3, 2])
     with col_filter:
-        filter_status = st.radio("Lọc danh sách:", ["Tất cả", "Chờ duyệt / Bản nháp (draft)", "Đã đăng (posted)"], horizontal=True)
+        filter_status = st.radio(
+            "Lọc danh sách:",
+            filter_choices,
+            index=default_filter_idx,
+            horizontal=True,
+            key="studio_status_radio",
+        )
+        st.session_state["_saved_studio_filter_status"] = filter_status
     with col_session:
         all_sessions = get_scan_sessions(limit=50)
-        def _fmt_session_label(s):
-            raw = s['label'] or s['started_at'] or ''
-            # Nếu label đã được set (định dạng dd/mm/yyyy HH:MM:SS), dùng luôn
-            # Nếu là ISO timestamp từ started_at, chuyển đổi
-            try:
-                if 'T' in raw or (len(raw) > 10 and '-' in raw[:10] and raw[4] == '-'):
-                    dt = datetime.fromisoformat(raw.replace('Z', '+00:00'))
-                    raw = dt.astimezone(VIETNAM_TIMEZONE).strftime('%d/%m/%Y %H:%M')
-                elif len(raw) > 16:
-                    raw = raw[:16]
-            except Exception:
-                pass
-            return f"{raw} ({s['rooms_count']} phòng)"
         if all_sessions:
             session_options = [_fmt_session_label(s) for s in all_sessions] + ["Tất cả lần quét"]
             session_ids = [s["id"] for s in all_sessions] + [None]
         else:
             session_options = ["Tất cả lần quét"]
             session_ids = [None]
+        default_session_idx = 0
+        if "_saved_studio_session_id" in st.session_state:
+            saved_sid = st.session_state["_saved_studio_session_id"]
+            if saved_sid in session_ids:
+                default_session_idx = session_ids.index(saved_sid)
+        if (
+            "studio_session_filter" in st.session_state
+            and st.session_state["studio_session_filter"] not in range(len(session_options))
+        ):
+            st.session_state.pop("studio_session_filter", None)
         selected_session_idx = st.selectbox(
             "Lọc theo lần quét:",
             range(len(session_options)),
             format_func=lambda i: session_options[i],
-            index=0,
+            index=default_session_idx,
             key="studio_session_filter",
         )
         selected_session_id = session_ids[selected_session_idx]
+        st.session_state["_saved_studio_session_id"] = selected_session_id
 
     status_param = None
     if filter_status == "Chờ duyệt / Bản nháp (draft)":
@@ -611,205 +674,252 @@ with tab2:
     if not rooms:
         st.info("Hiện chưa có phòng nào trong danh sách. Hãy quét Zalo hoặc dán tin nhắn thử nghiệm ở Tab 1!")
     else:
-        saved_image_paths_by_room = {}
-        for room in rooms:
-            imgs = room.get("images", [])
-            if not imgs:
-                continue
-            saved_paths = []
-            for image in imgs:
-                if not isinstance(image, dict):
-                    continue
-                image_path = image.get("path", "")
-                image_url = image.get("url", "")
-                if src.zalo_collector.is_ignored_image_url(image_url):
-                    continue
-                if image_path:
-                    resolved_path = Path(__file__).resolve().parent / image_path
-                    if resolved_path.is_file():
-                        saved_paths.append(str(resolved_path))
-            if saved_paths:
-                saved_image_paths_by_room[room["id"]] = saved_paths
+        gallery_exp = st.expander(
+            "🖼️ Ảnh phòng đã lưu",
+            expanded=False,
+            key="studio_saved_gallery_exp",
+            on_change="rerun",
+        )
+        if gallery_exp.open is not False:
+            with gallery_exp:
+                saved_image_paths_by_room = {}
+                for room in rooms:
+                    imgs = room.get("images", [])
+                    if not imgs:
+                        continue
+                    saved_paths = []
+                    for image in imgs:
+                        if not isinstance(image, dict):
+                            continue
+                        image_path = image.get("path", "")
+                        image_url = image.get("url", "")
+                        if src.zalo_collector.is_ignored_image_url(image_url):
+                            continue
+                        if image_path:
+                            resolved_path = Path(__file__).resolve().parent / image_path
+                            if resolved_path.is_file():
+                                saved_paths.append(str(resolved_path))
+                    if saved_paths:
+                        saved_image_paths_by_room[room["id"]] = saved_paths
 
-        with st.expander("🖼️ Ảnh phòng đã lưu", expanded=False):
-            if saved_image_paths_by_room:
-                room_by_id = {room["id"]: room for room in rooms}
-                photo_room_ids = list(saved_image_paths_by_room)
-                if st.session_state.get("studio_photo_room") not in photo_room_ids:
-                    st.session_state.pop("studio_photo_room", None)
-                selected_room_id = st.selectbox(
-                    "Chọn phòng để xem ảnh",
-                    photo_room_ids,
-                    format_func=lambda room_id: (
-                        f"#{room_id} · "
-                        f"{room_by_id[room_id].get('district') or 'Chưa rõ khu vực'} · "
-                        f"{room_by_id[room_id].get('price') or 'Chưa rõ giá'}"
-                    ),
-                    key="studio_photo_room",
-                )
-                gallery_columns = st.columns(8)
-                for image_index, image_path in enumerate(
-                    saved_image_paths_by_room[selected_room_id]
-                ):
-                    with gallery_columns[image_index % len(gallery_columns)]:
-                        st.image(image_path, width="stretch")
-            else:
-                st.info("Các phòng hiển thị hiện chưa có ảnh hợp lệ được lưu.")
+                if saved_image_paths_by_room:
+                    room_by_id = {room["id"]: room for room in rooms}
+                    photo_room_ids = list(saved_image_paths_by_room)
+                    if st.session_state.get("studio_photo_room") not in photo_room_ids:
+                        st.session_state.pop("studio_photo_room", None)
+                    selected_room_id = st.selectbox(
+                        "Chọn phòng để xem ảnh",
+                        photo_room_ids,
+                        format_func=lambda room_id: (
+                            f"#{room_id} · "
+                            f"{room_by_id[room_id].get('district') or 'Chưa rõ khu vực'} · "
+                            f"{room_by_id[room_id].get('price') or 'Chưa rõ giá'}"
+                        ),
+                        key="studio_photo_room",
+                    )
+                    gallery_columns = st.columns(8)
+                    for image_index, image_path in enumerate(
+                        saved_image_paths_by_room[selected_room_id]
+                    ):
+                        with gallery_columns[image_index % len(gallery_columns)]:
+                            st.image(image_path, width="stretch")
+                else:
+                    st.info("Các phòng hiển thị hiện chưa có ảnh hợp lệ được lưu.")
         st.markdown("---")
 
-        room_options = get_room_options_fast(limit=150)
-        room_labels = {
-            room["id"]: (
-                f"#{room['id']} · {room.get('district') or 'Chưa rõ khu vực'} · "
-                f"{room.get('price') or 'Chưa rõ giá'} · "
-                f"{room.get('title') or 'Chưa có tiêu đề'}"
-            )
-            for room in room_options
-        }
-        room_ids = list(room_labels)
-
         pending_image_groups = src.database.get_pending_room_images()
-        if pending_image_groups:
-            with st.expander(
-                f"📥 Ảnh Zalo chờ xác nhận ({len(pending_image_groups)})",
-                expanded=False,
-            ):
-                if st.button("🗑️ Xóa toàn bộ ảnh chờ xác nhận", key="btn_dismiss_all_pending", width="stretch"):
-                    dismiss_count = dismiss_all_pending_room_images()
-                    st.success(f"Đã xóa toàn bộ {dismiss_count} nhóm ảnh chờ xác nhận!")
-                    st.rerun()
+        pending_exp = st.expander(
+            f"📥 Ảnh Zalo chờ xác nhận ({len(pending_image_groups)})",
+            expanded=False,
+            key="studio_pending_images_exp",
+            on_change="rerun",
+        )
+        manual_upload_exp = st.expander(
+            "📤 Tải ảnh lên và gắn trực tiếp theo ID phòng",
+            expanded=False,
+            key="studio_manual_upload_exp",
+            on_change="rerun",
+        )
 
-                for pending in pending_image_groups:
-                    with st.container(border=True):
-                        st.markdown(
-                            f"**Nhóm:** {pending['group_name']}  \n"
-                            f"**Tin kèm ảnh:** "
-                            f"{pending.get('raw_text') or 'Không có nội dung văn bản'}"
+        room_labels = {}
+        room_ids = []
+        if pending_exp.open is not False or manual_upload_exp.open is not False:
+            room_options = get_room_options_fast(limit=150)
+            room_labels = {
+                room["id"]: (
+                    f"#{room['id']} · {room.get('district') or 'Chưa rõ khu vực'} · "
+                    f"{room.get('price') or 'Chưa rõ giá'} · "
+                    f"{room.get('title') or 'Chưa có tiêu đề'}"
+                )
+                for room in room_options
+            }
+            room_ids = list(room_labels)
+
+        if pending_exp.open is not False:
+            with pending_exp:
+                if pending_image_groups:
+                    if st.button("🗑️ Xóa toàn bộ ảnh chờ xác nhận", key="btn_dismiss_all_pending", width="stretch"):
+                        dismiss_count = dismiss_all_pending_room_images()
+                        st.success(f"Đã xóa toàn bộ {dismiss_count} nhóm ảnh chờ xác nhận!")
+                        st.rerun()
+
+                    pending_page_size = 15
+                    total_pending_pages = max(1, (len(pending_image_groups) + pending_page_size - 1) // pending_page_size)
+                    if total_pending_pages > 1:
+                        pending_page = st.number_input(
+                            f"Trang ảnh chờ xác nhận (1 - {total_pending_pages}, mỗi trang {pending_page_size} nhóm):",
+                            min_value=1,
+                            max_value=total_pending_pages,
+                            value=1,
+                            step=1,
+                            key="pending_images_page",
                         )
-                        pending_images = []
-                        for image in pending.get("images", []):
-                            image_url = image.get("url", "")
-                            image_path = image.get("path", "")
-                            if (
-                                image_path
-                                and not src.zalo_collector.is_ignored_image_url(
-                                    image_url
-                                )
-                            ):
-                                resolved_path = (
-                                    Path(__file__).resolve().parent / image_path
-                                )
-                                if resolved_path.is_file():
-                                    pending_images.append(
-                                        (image_path, str(resolved_path))
+                    else:
+                        pending_page = 1
+                    p_start = (int(pending_page) - 1) * pending_page_size
+                    visible_pendings = pending_image_groups[p_start : p_start + pending_page_size]
+
+                    for pending in visible_pendings:
+                        with st.container(border=True):
+                            st.markdown(
+                                f"**Nhóm:** {pending['group_name']}  \n"
+                                f"**Tin kèm ảnh:** "
+                                f"{pending.get('raw_text') or 'Không có nội dung văn bản'}"
+                            )
+                            pending_images = []
+                            for image in pending.get("images", []):
+                                image_url = image.get("url", "")
+                                image_path = image.get("path", "")
+                                if (
+                                    image_path
+                                    and not src.zalo_collector.is_ignored_image_url(
+                                        image_url
                                     )
-                        if pending_images:
-                            image_columns = st.columns(4)
-                            for image_index, (image_path, resolved_path) in enumerate(
-                                pending_images
-                            ):
-                                with image_columns[image_index % 4]:
-                                    st.image(resolved_path, width="stretch")
+                                ):
+                                    resolved_path = (
+                                        Path(__file__).resolve().parent / image_path
+                                    )
+                                    if resolved_path.is_file():
+                                        pending_images.append(
+                                            (image_path, str(resolved_path))
+                                        )
+                            if pending_images:
+                                image_columns = st.columns(4)
+                                for image_index, (image_path, resolved_path) in enumerate(
+                                    pending_images
+                                ):
+                                    with image_columns[image_index % 4]:
+                                        st.image(resolved_path, width="stretch")
+                                        if st.button(
+                                            "🗑 Xóa khỏi hàng chờ",
+                                            key=(
+                                                f"remove_pending_image_"
+                                                f"{pending['id']}_{image_index}"
+                                            ),
+                                        ):
+                                            try:
+                                                remove_pending_room_image(
+                                                    pending["id"], image_path
+                                                )
+                                            except ValueError as error:
+                                                st.error(str(error))
+                                            else:
+                                                st.rerun()
+                            else:
+                                st.warning("Không tìm thấy tệp ảnh trên máy.")
+
+                            if room_ids and pending_images:
+                                target_room_id = st.selectbox(
+                                    "Chọn đúng phòng trước khi gắn ảnh",
+                                    room_ids,
+                                    format_func=lambda room_id: room_labels[room_id],
+                                    key=f"pending_image_room_{pending['id']}",
+                                )
+                                assign_col, dismiss_col = st.columns(2)
+                                with assign_col:
                                     if st.button(
-                                        "🗑 Xóa khỏi hàng chờ",
-                                        key=(
-                                            f"remove_pending_image_"
-                                            f"{pending['id']}_{image_index}"
-                                        ),
+                                        "✅ Xác nhận gắn ảnh",
+                                        key=f"assign_pending_image_{pending['id']}",
                                     ):
                                         try:
-                                            remove_pending_room_image(
-                                                pending["id"], image_path
+                                            added = assign_pending_room_images(
+                                                pending["id"], target_room_id
                                             )
                                         except ValueError as error:
                                             st.error(str(error))
                                         else:
+                                            if added:
+                                                st.success(
+                                                    f"Đã gắn {added} ảnh vào phòng "
+                                                    f"#{target_room_id}."
+                                                )
+                                            else:
+                                                st.info(
+                                                    f"Ảnh đã có sẵn trong phòng "
+                                                    f"#{target_room_id}."
+                                                )
                                             st.rerun()
-                        else:
-                            st.warning("Không tìm thấy tệp ảnh trên máy.")
-
-                        if room_ids and pending_images:
-                            target_room_id = st.selectbox(
-                                "Chọn đúng phòng trước khi gắn ảnh",
-                                room_ids,
-                                format_func=lambda room_id: room_labels[room_id],
-                                key=f"pending_image_room_{pending['id']}",
-                            )
-                            assign_col, dismiss_col = st.columns(2)
-                            with assign_col:
-                                if st.button(
-                                    "✅ Xác nhận gắn ảnh",
-                                    key=f"assign_pending_image_{pending['id']}",
-                                ):
-                                    try:
-                                        added = assign_pending_room_images(
-                                            pending["id"], target_room_id
-                                        )
-                                    except ValueError as error:
-                                        st.error(str(error))
-                                    else:
-                                        if added:
-                                            st.success(
-                                                f"Đã gắn {added} ảnh vào phòng "
-                                                f"#{target_room_id}."
-                                            )
-                                        else:
-                                            st.info(
-                                                f"Ảnh đã có sẵn trong phòng "
-                                                f"#{target_room_id}."
-                                            )
+                                with dismiss_col:
+                                    if st.button(
+                                        "Bỏ qua ảnh này",
+                                        key=f"dismiss_pending_image_{pending['id']}",
+                                    ):
+                                        dismiss_pending_room_images(pending["id"])
                                         st.rerun()
-                            with dismiss_col:
-                                if st.button(
-                                    "Bỏ qua ảnh này",
-                                    key=f"dismiss_pending_image_{pending['id']}",
-                                ):
-                                    dismiss_pending_room_images(pending["id"])
-                                    st.rerun()
-                        elif not room_ids:
-                            st.info("Chưa có phòng để gắn ảnh.")
-        else:
-            with st.expander("📥 Ảnh Zalo chờ xác nhận (0)", expanded=False):
-                st.info("Hiện không có ảnh Zalo nào chờ xác nhận.")
-
-        with st.expander(
-            "📤 Tải ảnh lên và gắn trực tiếp theo ID phòng",
-            expanded=False,
-        ):
-            manual_room_id = st.selectbox(
-                "Chọn phòng nhận ảnh",
-                room_ids,
-                format_func=lambda room_id: room_labels[room_id],
-                key="manual_room_photo_target",
-            )
-            uploaded_room_images = st.file_uploader(
-                "Chọn ảnh JPG, PNG hoặc WEBP",
-                type=["jpg", "jpeg", "png", "webp"],
-                accept_multiple_files=True,
-                key="manual_room_photo_files",
-            )
-            if st.button(
-                "💾 Lưu ảnh vào phòng đã chọn",
-                key="save_manual_room_photos",
-            ):
-                try:
-                    saved_count = save_uploaded_room_images(
-                        manual_room_id,
-                        [
-                            (image.name, image.getvalue())
-                            for image in uploaded_room_images
-                        ],
-                    )
-                except ValueError as error:
-                    st.error(str(error))
+                            elif not room_ids:
+                                st.info("Chưa có phòng để gắn ảnh.")
                 else:
-                    st.success(
-                        f"Đã lưu {saved_count} ảnh cho phòng #{manual_room_id}."
-                    )
-                    st.rerun()
+                    st.info("Hiện không có ảnh Zalo nào chờ xác nhận.")
+
+        if manual_upload_exp.open is not False:
+            with manual_upload_exp:
+                manual_room_id = st.selectbox(
+                    "Chọn phòng nhận ảnh",
+                    room_ids,
+                    format_func=lambda room_id: room_labels[room_id],
+                    key="manual_room_photo_target",
+                )
+                uploaded_room_images = st.file_uploader(
+                    "Chọn ảnh JPG, PNG hoặc WEBP",
+                    type=["jpg", "jpeg", "png", "webp"],
+                    accept_multiple_files=True,
+                    key="manual_room_photo_files",
+                )
+                if st.button(
+                    "💾 Lưu ảnh vào phòng đã chọn",
+                    key="save_manual_room_photos",
+                ):
+                    try:
+                        saved_count = save_uploaded_room_images(
+                            manual_room_id,
+                            [
+                                (image.name, image.getvalue())
+                                for image in uploaded_room_images
+                            ],
+                        )
+                    except ValueError as error:
+                        st.error(str(error))
+                    else:
+                        st.success(
+                            f"Đã lưu {saved_count} ảnh cho phòng #{manual_room_id}."
+                        )
+                        st.rerun()
+
+        st.caption(
+            f"📌 Đang hiển thị đầy đủ **{len(rooms)}** phòng của lần quét đã chọn. "
+            "Bấm mở từng phòng để tải ảnh và biên tập bài đăng."
+        )
 
         for r in rooms:
-            with st.expander(f"🏡 [{r.get('district') or 'Khu vực'}] {r.get('title')} — 💰 {r.get('price')} (ID: #{r.get('id')})", expanded=False):
+            room_exp = st.expander(
+                f"🏡 [{r.get('district') or 'Khu vực'}] {r.get('title')} — 💰 {r.get('price')} (ID: #{r.get('id')})",
+                expanded=False,
+                key=f"studio_room_exp_{r['id']}",
+                on_change="rerun",
+            )
+            if room_exp.open is False:
+                continue
+            with room_exp:
                 # 1. Khu vực Quản lý & Hiển thị ảnh phòng (Trải rộng TO HẾT KHUNG 100%)
                 room_images = [
                     img for img in r.get("images", [])
@@ -826,26 +936,33 @@ with tab2:
                 with img_header_col:
                     st.markdown(f"#### 🖼️ Ảnh phòng ({len(valid_saved_images)} ảnh)")
                 with img_add_col:
-                    with st.popover("➕ Thêm ảnh từ máy tính", width='stretch'):
-                        new_uploads = st.file_uploader(
-                            "Chọn ảnh JPG, PNG hoặc WEBP",
-                            type=["jpg", "jpeg", "png", "webp"],
-                            accept_multiple_files=True,
-                            key=f"uploader_room_{r['id']}",
-                        )
-                        if st.button("💾 Lưu ảnh vào phòng", key=f"btn_save_upload_{r['id']}", width='stretch'):
-                            if new_uploads:
-                                try:
-                                    saved_count = save_uploaded_room_images(
-                                        r["id"],
-                                        [(up.name, up.getvalue()) for up in new_uploads],
-                                    )
-                                    st.success(f"Đã thêm {saved_count} ảnh!")
-                                    st.rerun()
-                                except Exception as err:
-                                    st.error(str(err))
-                            else:
-                                st.warning("Vui lòng chọn ít nhất 1 ảnh.")
+                    upload_pop = st.popover(
+                        "➕ Thêm ảnh từ máy tính",
+                        width="stretch",
+                        key=f"pop_upload_room_{r['id']}",
+                        on_change="rerun",
+                    )
+                    if upload_pop.open is not False:
+                        with upload_pop:
+                            new_uploads = st.file_uploader(
+                                "Chọn ảnh JPG, PNG hoặc WEBP",
+                                type=["jpg", "jpeg", "png", "webp"],
+                                accept_multiple_files=True,
+                                key=f"uploader_room_{r['id']}",
+                            )
+                            if st.button("💾 Lưu ảnh vào phòng", key=f"btn_save_upload_{r['id']}", width='stretch'):
+                                if new_uploads:
+                                    try:
+                                        saved_count = save_uploaded_room_images(
+                                            r["id"],
+                                            [(up.name, up.getvalue()) for up in new_uploads],
+                                        )
+                                        st.success(f"Đã thêm {saved_count} ảnh!")
+                                        st.rerun()
+                                    except Exception as err:
+                                        st.error(str(err))
+                                else:
+                                    st.warning("Vui lòng chọn ít nhất 1 ảnh.")
 
                 if valid_saved_images:
                     with st.container(height=320, border=True):
@@ -992,11 +1109,11 @@ with tab2:
 
                 with col_fb:
                     st.markdown("#### 📘 Bài Đăng Facebook")
-                    edited_fb = st.text_area("Caption Facebook:", value=fb_caption, height=220, key=fb_key)
+                    edited_fb = st.text_area("Caption Facebook:", height=220, key=fb_key)
 
                 with col_th:
                     st.markdown("#### 🧵 Bài Đăng Threads")
-                    edited_th = st.text_area("Caption Threads:", value=threads_caption, height=220, key=threads_key)
+                    edited_th = st.text_area("Caption Threads:", height=220, key=threads_key)
 
                 # Các nút thao tác
                 btn_c1, btn_c2, btn_c3 = st.columns([1, 1, 2])
@@ -1102,7 +1219,8 @@ def get_cached_table_data(limit: int = 100, scan_session_id: int = None) -> list
         table_data.append(row)
     return table_data
 
-with tab3:
+if tab3.open is not False:
+  with tab3:
     col_t3_title, col_t3_session, col_t3_btn = st.columns([3, 2, 1])
     with col_t3_title:
         st.subheader("📋 Bảng Dữ Liệu Phòng Trọ Đã Lưu Trữ")
@@ -1114,14 +1232,25 @@ with tab3:
         else:
             t3_session_options = ["Tất cả lần quét"]
             t3_session_ids = [None]
+        default_t3_idx = 0
+        if "_saved_tab3_session_id" in st.session_state:
+            saved_t3_sid = st.session_state["_saved_tab3_session_id"]
+            if saved_t3_sid in t3_session_ids:
+                default_t3_idx = t3_session_ids.index(saved_t3_sid)
+        if (
+            "tab3_session_filter" in st.session_state
+            and st.session_state["tab3_session_filter"] not in range(len(t3_session_options))
+        ):
+            st.session_state.pop("tab3_session_filter", None)
         t3_selected_session_idx = st.selectbox(
             "Lọc theo lần quét:",
             range(len(t3_session_options)),
             format_func=lambda i: t3_session_options[i],
-            index=0,
+            index=default_t3_idx,
             key="tab3_session_filter",
         )
         t3_selected_session_id = t3_session_ids[t3_selected_session_idx]
+        st.session_state["_saved_tab3_session_id"] = t3_selected_session_id
     with col_t3_btn:
         if st.button("🔄 Làm mới dữ liệu", key="btn_refresh_tab3"):
             get_cached_table_data.clear()
@@ -1177,7 +1306,8 @@ with tab3:
         st.info("Chưa có bản ghi nào trong cơ sở dữ liệu.")
 
 # ----------------- TAB 4: CÀI ĐẶT HỆ THỐNG -----------------
-with tab4:
+if tab4.open is not False:
+  with tab4:
     st.subheader("⚙️ Cấu Hình API & Tùy Chọn Hệ Thống")
     
     with st.form("settings_form"):

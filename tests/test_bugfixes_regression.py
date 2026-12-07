@@ -2826,6 +2826,66 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertEqual([i["path"] for i in paired_y[1]["images"]], ["room_b.jpg"])
         self.assertEqual(unmatched_y, [])
 
+    def test_app_lazy_rendering_preserves_full_room_list_and_prevents_ws_queue_overflow(self):
+        """Đảm bảo app.py hiển thị đầy đủ danh sách phòng của lần quét với lazy expander/tabs
+        và nâng giới hạn hàng đợi WebSocket để không bao giờ bị treo 'Stop' khi có >100 phòng."""
+        import ast
+        from pathlib import Path
+
+        app_path = Path(__file__).resolve().parent.parent / "app.py"
+        src = app_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+
+        has_ws_queue_helper = False
+        has_lazy_tabs = False
+        has_full_rooms_loop = False
+        has_lazy_room_expander = False
+        caption_text_areas_without_default_value = 0
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_ensure_streamlit_ws_queue_capacity":
+                has_ws_queue_helper = True
+            elif isinstance(node, ast.For):
+                if (
+                    isinstance(node.target, ast.Name)
+                    and node.target.id == "r"
+                    and isinstance(node.iter, ast.Name)
+                    and node.iter.id == "rooms"
+                ):
+                    has_full_rooms_loop = True
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                if node.func.attr == "tabs":
+                    if (
+                        "on_change" in kw_map
+                        and isinstance(kw_map["on_change"], ast.Constant)
+                        and kw_map["on_change"].value == "rerun"
+                    ):
+                        has_lazy_tabs = True
+                elif node.func.attr == "expander":
+                    if (
+                        "on_change" in kw_map
+                        and isinstance(kw_map["on_change"], ast.Constant)
+                        and kw_map["on_change"].value == "rerun"
+                        and "key" in kw_map
+                        and "studio_room_exp_" in ast.unparse(kw_map["key"])
+                    ):
+                        has_lazy_room_expander = True
+                elif node.func.attr == "text_area":
+                    if "key" in kw_map and ast.unparse(kw_map["key"]) in {"fb_key", "threads_key"}:
+                        self.assertNotIn(
+                            "value",
+                            kw_map,
+                            "st.text_area với key fb_key/threads_key không được truyền thêm value= gây cảnh báo Session State API",
+                        )
+                        caption_text_areas_without_default_value += 1
+
+        self.assertTrue(has_ws_queue_helper)
+        self.assertTrue(has_lazy_tabs)
+        self.assertTrue(has_full_rooms_loop)
+        self.assertTrue(has_lazy_room_expander)
+        self.assertEqual(caption_text_areas_without_default_value, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
