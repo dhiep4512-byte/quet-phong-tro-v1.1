@@ -280,11 +280,20 @@ def _save_message_images(
                                 }
                                 if (!sourceBubbleKey) {
                                     const qidChild = ancestor.querySelector('[data-qid]');
+                                    const rawDid = ancestor.getAttribute('data-id') || '';
+                                    const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
+                                    const bbChild = ancestor.querySelector('[id^="bb_msg_id_"], [id^="msg_"]');
+                                    const frameChild = ancestor.querySelector('[id^="message-frame_"]');
+                                    const bbAnc = (!ancestor.id && !bbChild) ? ancestor.closest('[id^="bb_msg_id_"], [id^="msg_"]') : null;
+                                    const validBbAnc = (bbAnc && bbAnc.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message').length <= 1) ? bbAnc : null;
                                     sourceBubbleKey =
                                         ancestor.id ||
-                                        ancestor.getAttribute('data-id') ||
+                                        (bbChild ? bbChild.id : '') ||
+                                        (validBbAnc ? validBbAnc.id : '') ||
                                         ancestor.getAttribute('data-qid') ||
                                         (qidChild ? qidChild.getAttribute('data-qid') : '') ||
+                                        (frameChild ? frameChild.id : '') ||
+                                        validDid ||
                                         ancestor.getAttribute('data-zalo-scan-uid') ||
                                         '';
                                 }

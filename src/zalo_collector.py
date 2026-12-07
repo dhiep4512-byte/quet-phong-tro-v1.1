@@ -20,6 +20,7 @@ from src.local_processor import (
 from src.database import (
     compute_hash,
     get_existing_message_hashes,
+    get_existing_room_image_hashes,
     get_last_scan_time,
     set_last_scan_time,
     VIETNAM_TIMEZONE,
@@ -51,6 +52,7 @@ from src.zalo_pairing import (
     _is_different_listing_boundary,
     _attach_preceding_images,
     _attach_following_images,
+    _image_content_hash,
     _is_group_in_set,
     _prepare_group_messages,
     _has_multiple_listing_addresses,
@@ -492,6 +494,11 @@ class ZaloCollector:
                         if (skip_existing and _retry_only is None and _retry_groups is None)
                         else set()
                     )
+                    existing_room_img_hashes = (
+                        get_existing_room_image_hashes(group_name)
+                        if (skip_existing and _retry_only is None and _retry_groups is None)
+                        else set()
+                    )
                     group_since_time = since_timestamp if since_timestamp is not None else (
                         (get_last_scan_time(group_name) or get_last_scan_time())
                         if skip_existing
@@ -649,7 +656,9 @@ class ZaloCollector:
                                             const txt = (el.innerText || '').trim();
                                             const qidNode = el.querySelector('[data-qid]');
                                             const qid = el.getAttribute('data-qid') || (qidNode ? qidNode.getAttribute('data-qid') : '') || '';
-                                            const uid = el.id || el.getAttribute('data-id') || qid || txt.slice(0, 80);
+                                            const rawDid = el.getAttribute('data-id') || '';
+                                            const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
+                                            const uid = el.id || qid || validDid || txt.slice(0, 80);
                                             if (seenKeys.has(uid)) continue;
                                             seenKeys.add(uid);
                                             let tStr = '';
@@ -742,6 +751,8 @@ class ZaloCollector:
                         bubble_records = []
                         seen_bubble_keys = set()
                         duplicate_img_urls = set()
+                        viewer_seen_img_hashes = set(existing_room_img_hashes)
+                        confirmed_room_img_hashes = set(existing_room_img_hashes)
                         scanned_bubble_keys_with_media = set()
                         incomplete_media_keys = set()
                         total_seen_bubbles = 0
@@ -840,7 +851,9 @@ class ZaloCollector:
                                             const bbChild = skip ? null : el.querySelector('[id^="bb_msg_id_"], [id^="msg_"]');
                                             const bbAncestor = (!skip && !el.id && !bbChild) ? el.closest('[id^="bb_msg_id_"], [id^="msg_"]') : null;
                                             const validBbAncestor = (bbAncestor && bbAncestor.querySelectorAll('div[id^="bb_msg_id_"], div[id^="msg_"], .chat-message').length <= 1) ? bbAncestor : null;
-                                            const uid = el.id || (bbChild ? bbChild.id : '') || (validBbAncestor ? validBbAncestor.id : '') || el.getAttribute('data-id') || qid || frameId || scanUid;
+                                            const rawDid = el.getAttribute('data-id') || '';
+                                            const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
+                                            const uid = el.id || (bbChild ? bbChild.id : '') || (validBbAncestor ? validBbAncestor.id : '') || qid || frameId || validDid || scanUid;
                                             const elRect = el.getBoundingClientRect();
                                             const rectTop = elRect.top;
                                             const inViewport = !skip && elRect.height > 0 && elRect.bottom > 0 && elRect.top < vh;
@@ -947,12 +960,13 @@ class ZaloCollector:
                                                 return s.includes('avatar') || s.includes('ava-talk.zadn.vn') || s.includes('emoji') || s.includes('iconlike') || cls.includes('react-icon');
                                             };
                                             const contentImgs = imgEls.filter(im => !isStickerOnlyImg(im) && !isAvatarOrIcon(im));
-                                            const rawPhotoContainers = skip ? [] : Array.from(el.querySelectorAll('.album__item, .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture')).filter(
+                                            const rawPhotoContainers = skip ? [] : Array.from(el.querySelectorAll('.album__item, .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture, [data-component="photo"], [data-component="album"], [data-component*="image"]')).filter(
                                                 pc => !isInsideQuote(pc)
                                                     && !pc.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')
                                                     && !(pc.querySelector('video, [class*="video"]') && !pc.querySelector('img'))
                                             );
                                             const photoContainers = rawPhotoContainers;
+                                            const videoCount = skip ? 0 : Array.from(el.querySelectorAll('video, [class*="video-msg"], [class*="video-item"]')).filter(v => !isInsideQuote(v)).length;
                                             const hasSticker = !skip && (
                                                 ((!!el.querySelector('[data-component="sticker"], .sticker-message, [class*="sticker"]')) && contentImgs.length === 0 && photoContainers.length === 0) ||
                                                 (imgEls.length > 0 && imgEls.every(isStickerOnlyImg))
@@ -982,7 +996,7 @@ class ZaloCollector:
                                                     }
                                                 }
                                             }
-                                            return { skip, uid, qid, frameId, scanUid, rectTop, inViewport, dateLabel, nextDateLabel, sender, senderUid, groupedWithPrev, domTime, isGroupTime, imgSrcs, albumTileCount: photoContainers.length, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
+                                            return { skip, uid, qid, frameId, scanUid, rectTop, inViewport, dateLabel, nextDateLabel, sender, senderUid, groupedWithPrev, domTime, isGroupTime, imgSrcs, albumTileCount: photoContainers.length, videoCount, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
                                         });
                                     }""",
                                     message_selector,
@@ -1172,7 +1186,9 @@ class ZaloCollector:
                                                         suid = 'zscan_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
                                                         el.setAttribute('data-zalo-scan-uid', suid);
                                                     }
-                                                    const id = el.id || el.getAttribute('data-id') || el.getAttribute('data-qid') || suid;
+                                                    const rawDid = el.getAttribute('data-id') || '';
+                                                    const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
+                                                    const id = el.id || el.getAttribute('data-qid') || validDid || suid;
                                                     const img = el.querySelector('img');
                                                     const src = img ? (img.getAttribute('src') || '') : '';
                                                     return [id, src];
@@ -1225,7 +1241,7 @@ class ZaloCollector:
                                             # Kiểm tra grace window cho nhóm ảnh gửi TRƯỚC bài đăng: nếu tin gần nhất ngay dưới là bài đăng chưa có ảnh,
                                             # cho phép lấy tiếp các bubble ảnh ngay phía trên trong vòng 10 phút trước mốc cutoff.
                                             in_preceding_grace = False
-                                            if is_preceding_group and (since_cutoff - b_time) <= timedelta(minutes=10):
+                                            if is_preceding_group and (since_cutoff - b_time) <= timedelta(minutes=3):
                                                 last_real_msg = next(
                                                     (
                                                         m for m in reversed(group_messages)
@@ -1241,7 +1257,10 @@ class ZaloCollector:
                                                     and not self._is_sub_album_label(pre_text)
                                                 )
                                                 if last_real_msg is not None and cand_has_media and cand_not_listing:
-                                                    if last_real_msg.get("_is_text_candidate") or (not last_real_msg.get("_is_text_candidate") and last_real_msg.get("images")):
+                                                    if (
+                                                        (last_real_msg.get("_is_text_candidate") and not last_real_msg.get("images"))
+                                                        or (not last_real_msg.get("_is_text_candidate") and last_real_msg.get("images"))
+                                                    ):
                                                         in_preceding_grace = True
 
                                             if not in_preceding_grace:
@@ -1327,10 +1346,20 @@ class ZaloCollector:
                                     if (need_expand_check or need_media_scan) and use_dom_snapshot:
                                         pinned = None
                                         snap_uid_val = str(snap.get("uid") or "")
-                                        if snap_uid_val.startswith(("bb_msg_id_", "msg_")):
+                                        snap_qid_val = str(snap.get("qid") or "")
+                                        snap_frame_val = str(snap.get("frameId") or "")
+                                        if snap_uid_val.startswith(("bb_msg_id_", "msg_", "message-frame_")):
                                             id_loc = page.locator(f'#{snap_uid_val}').first
                                             if id_loc.count() > 0:
                                                 pinned = id_loc
+                                        if pinned is None and snap_qid_val:
+                                            qid_loc = page.locator(f'[data-qid="{snap_qid_val}"]').first
+                                            if qid_loc.count() > 0:
+                                                pinned = qid_loc
+                                        if pinned is None and snap_frame_val:
+                                            frm_loc = page.locator(f'#{snap_frame_val}').first
+                                            if frm_loc.count() > 0:
+                                                pinned = frm_loc
                                         if pinned is None and scan_uid:
                                             suid_loc = page.locator(f'[data-zalo-scan-uid="{scan_uid}"]').first
                                             if suid_loc.count() > 0:
@@ -1473,6 +1502,7 @@ class ZaloCollector:
                                         group_messages.append(
                                             {
                                                 "_is_boundary_only": True,
+                                                "_is_duplicate_listing": True,
                                                 "raw_text": text,
                                                 "sender": sender_name,
                                                 "_sender_uid": sender_uid,
@@ -1589,13 +1619,14 @@ class ZaloCollector:
                                                 if isinstance(plus_eval, int) and plus_eval > 0:
                                                     has_plus_overlay = True
                                                     plus_count = plus_eval
+                                            video_count = int(snap.get("videoCount") or 0) if use_dom_snapshot else 0
                                             expected_album_count = (
                                                 min(max_room_imgs, (max(1, len(images) - 1) + plus_count) if len(images) >= 2 else (len(images) + plus_count))
                                                 if plus_count > 0
                                                 else max_room_imgs
                                             )
-                                            if has_plus_overlay and len(images) < expected_album_count:
-                                                media_imgs_loc = active_bubble.locator(".photo-item img, .picture-item img, .chat-image img, div.picture img")
+                                            if has_plus_overlay and (len(images) + video_count) < expected_album_count:
+                                                media_imgs_loc = active_bubble.locator(".album__item img, .photo-item img, .picture-item img, .chat-image img, div.picture img, [data-component='photo'] img")
                                                 if media_imgs_loc.count() > 0:
                                                     first_img = getattr(media_imgs_loc, "last", None) or media_imgs_loc.first
                                                 else:
@@ -1623,11 +1654,13 @@ class ZaloCollector:
                                                             unchanged_steps = 0
                                                             last_main_src = None
                                                             slide_limit = min(max_room_imgs, plus_count + 1) if plus_count > 0 else max_room_imgs
+                                                            traversed_items = 0
                                                             for _slide_idx in range(slide_limit):
-                                                                if len(images) >= expected_album_count:
+                                                                if (len(images) + video_count) >= expected_album_count or traversed_items >= slide_limit:
                                                                     break
                                                                 cur_main_src = ""
                                                                 thumb_urls = set()
+                                                                slide_has_video = False
                                                                 poll_deadline = time.time() + (0.9 if _slide_idx > 0 else 0.3)
                                                                 while True:
                                                                     try:
@@ -1650,18 +1683,29 @@ class ZaloCollector:
                                                                                     best = s;
                                                                                 }
                                                                             }
-                                                                            return { mainSrc: best, thumbUrls: thumbs };
+                                                                            const hasVideo = !!vr.querySelector('video');
+                                                                            return { mainSrc: best, thumbUrls: thumbs, hasVideo };
                                                                         }""")
                                                                         if isinstance(vr_info, dict):
                                                                             cur_main_src = vr_info.get("mainSrc") or ""
                                                                             thumb_urls = set(vr_info.get("thumbUrls") or [])
+                                                                            slide_has_video = bool(vr_info.get("hasVideo"))
                                                                         elif isinstance(vr_info, str):
                                                                             cur_main_src = vr_info
                                                                     except Exception:
                                                                         cur_main_src = ""
-                                                                    if _slide_idx == 0 or (cur_main_src and cur_main_src != last_main_src) or time.time() >= poll_deadline:
+                                                                    if _slide_idx == 0 or (cur_main_src and cur_main_src != last_main_src) or slide_has_video or time.time() >= poll_deadline:
                                                                         break
                                                                     self._wait_page_ms(page, 100)
+
+                                                                if slide_has_video and not cur_main_src:
+                                                                    traversed_items += 1
+                                                                    try:
+                                                                        page.keyboard.press("ArrowRight")
+                                                                        self._wait_page_ms(page, 220)
+                                                                    except Exception:
+                                                                        break
+                                                                    continue
 
                                                                 if cur_main_src:
                                                                     if cur_main_src == last_main_src:
@@ -1690,11 +1734,20 @@ class ZaloCollector:
                                                                     ]
                                                                     if matched:
                                                                         s_imgs = matched[:1]
+                                                                crossed_to_other_room = False
                                                                 for vi in s_imgs:
-                                                                    if vi.get("path") and vi.get("path") not in existing_paths:
+                                                                    v_path = vi.get("path")
+                                                                    v_hash = _image_content_hash(vi) or (Path(v_path).stem if v_path else None)
+                                                                    if v_path and v_path not in existing_paths:
+                                                                        if v_hash and v_hash in viewer_seen_img_hashes:
+                                                                            crossed_to_other_room = True
+                                                                            break
                                                                         images.append(vi)
-                                                                        existing_paths.add(vi.get("path"))
-                                                                if len(images) >= expected_album_count:
+                                                                        existing_paths.add(v_path)
+                                                                if crossed_to_other_room:
+                                                                    break
+                                                                traversed_items += 1
+                                                                if (len(images) + video_count) >= expected_album_count or traversed_items >= slide_limit:
                                                                     break
                                                                 try:
                                                                     page.keyboard.press("ArrowRight")
@@ -1705,7 +1758,7 @@ class ZaloCollector:
                                                         try:
                                                             page.keyboard.press("Escape")
                                                             self._wait_page_ms(page, 150)
-                                                            close_btn = page.locator("[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, [title='Đóng']").first
+                                                            close_btn = page.locator("[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, .image-show__close, .image-show [class*='close'], [data-translate-title='STR_CLOSE'], [title='Đóng']").first
                                                             if close_btn.count() > 0 and close_btn.is_visible():
                                                                 close_btn.click(timeout=500)
                                                             if viewer_saved_scroll is not None:
@@ -1755,6 +1808,11 @@ class ZaloCollector:
                                                 }
                                             )
                                         continue
+
+                                    for _saved_im in images:
+                                        _ih = _image_content_hash(_saved_im) or (Path(_saved_im["path"]).stem if _saved_im.get("path") else None)
+                                        if _ih:
+                                            viewer_seen_img_hashes.add(_ih)
 
                                     if is_text_candidate and not self._is_room_listing_candidate(text):
                                         is_text_candidate = False
@@ -1929,7 +1987,9 @@ class ZaloCollector:
                                                     const qid = el.getAttribute('data-qid') || (qEl ? qEl.getAttribute('data-qid') : '') || '';
                                                     const fEl = el.querySelector('[id^="message-frame_"]');
                                                     const fid = fEl ? (fEl.id || '') : '';
-                                                    for (const cand of [el.id, el.getAttribute('data-id'), qid, fid, suid]) {
+                                                    const rawDid = el.getAttribute('data-id') || '';
+                                                    const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
+                                                    for (const cand of [el.id, validDid, qid, fid, suid]) {
                                                         if (cand && prevSet.has('id:' + cand)) {
                                                             overlap = true;
                                                             break;
@@ -1979,7 +2039,9 @@ class ZaloCollector:
                                                     realCount++;
                                                     if (!firstKey) {{
                                                         const q = n.getAttribute('data-qid') || '';
-                                                        firstKey = n.id || n.getAttribute('data-id') || q || n.getAttribute('data-zalo-scan-uid') || (n.innerText || '').trim().slice(0, 60);
+                                                        const rawDid = n.getAttribute('data-id') || '';
+                                                        const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
+                                                        firstKey = n.id || q || validDid || n.getAttribute('data-zalo-scan-uid') || (n.innerText || '').trim().slice(0, 60);
                                                     }}
                                                 }}
                                                 return {{
@@ -2113,7 +2175,9 @@ class ZaloCollector:
                                                 const suid = el.getAttribute('data-zalo-scan-uid') || '';
                                                 const qEl = el.querySelector('[data-qid]');
                                                 const qid = el.getAttribute('data-qid') || (qEl ? qEl.getAttribute('data-qid') : '') || '';
-                                                const id = el.id || el.getAttribute('data-id') || qid || suid;
+                                                const rawDid = el.getAttribute('data-id') || '';
+                                                const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
+                                                const id = el.id || qid || validDid || suid;
                                                 const img = el.querySelector('img');
                                                 const src = img ? (img.getAttribute('src') || '') : '';
                                                 let sender = '';
@@ -2325,12 +2389,36 @@ class ZaloCollector:
                                 image["source_bubble_key"] = ""
                                 image.pop("source_bubble_index", None)
                             filtered_page_images.append(image)
+                        for _m in messages_to_process:
+                            for _im in _m.get("images", []):
+                                _ih = _image_content_hash(_im) or (Path(_im["path"]).stem if _im.get("path") else None)
+                                if _ih:
+                                    confirmed_room_img_hashes.add(_ih)
                         page_images = _pair_page_images_with_messages(
                             group_name,
                             filtered_page_images,
                             bubble_records,
                             messages_to_process,
+                            existing_room_image_hashes=confirmed_room_img_hashes,
                         )
+                        for _m in messages_to_process:
+                            for _im in _m.get("images", []):
+                                _ih = _image_content_hash(_im) or (Path(_im["path"]).stem if _im.get("path") else None)
+                                if _ih:
+                                    confirmed_room_img_hashes.add(_ih)
+                        unmatched_image_messages = [
+                            um for um in (
+                                {
+                                    **um,
+                                    "images": [
+                                        _im for _im in um.get("images", [])
+                                        if (_image_content_hash(_im) or (Path(_im["path"]).stem if _im.get("path") else None)) not in confirmed_room_img_hashes
+                                    ],
+                                }
+                                for um in unmatched_image_messages
+                            )
+                            if um.get("images") or um.get("image_errors")
+                        ]
                         page_image_groups = {}
                         for image in page_images:
                             source_text = image.pop("source_text", "").strip()

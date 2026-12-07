@@ -458,14 +458,59 @@ def _has_confirmed_same_sender(msg_a: Dict[str, Any], msg_b: Dict[str, Any]) -> 
     return bool(s1 not in generic and s2 not in generic and s1 == s2)
 
 
+_LISTING_CODE_RE = re.compile(
+    r"(?:^|[\s(\[,\"'🌹🌷🌺✨📍🏠🏡🏢])(?:mã|ma)(?:\s*[:\-]\s*|\s+)([a-z0-9][a-z0-9_/\-\.]{0,48}(?:\s+\d{2,5})?)(?=$|[\s,;\)\].!?\"'])",
+    re.IGNORECASE,
+)
+
+
+def _extract_listing_codes(text: str) -> set:
+    """Trích xuất mã tin phòng trọ hợp lệ (loại bỏ từ thông dụng như 'max', 'mai')."""
+    norm = _normalize_message_text(text)
+    if not norm:
+        return set()
+    codes = set()
+    for match in _LISTING_CODE_RE.findall(norm):
+        cleaned = re.sub(r"\s+", "", match.strip("._-/")).casefold()
+        if len(cleaned) >= 2 and any(ch.isdigit() for ch in cleaned):
+            codes.add(cleaned)
+    return codes
+
+
+def _extract_listing_locations(norm_text: str) -> set:
+    locs = set()
+    for m in re.findall(r"(?:địa\s*chỉ|dia\s*chi)\s*[:\-]?\s*([^\n\r\.\–\-]+)", norm_text):
+        clean = m.strip()
+        for part in clean.split(","):
+            part_clean = part.strip()
+            if len(part_clean) >= 4 and not re.fullmatch(r"số\s*\d+[a-z]?", part_clean):
+                locs.add(part_clean)
+    for m in re.findall(
+        r"\b(?:ngõ|ngách|đường|phố|hẻm)\s+([0-9a-z\s/]{3,30}?)(?=[,\n\.\-\(\)]|\s+(?:oto|ô\s*tô|oto\s*đỗ|giá|p\d|phòng|$))",
+        norm_text,
+    ):
+        loc_clean = m.strip()
+        if len(loc_clean) >= 3 and not re.fullmatch(r"\d+", loc_clean):
+            locs.add(loc_clean)
+    return locs
+
+
 def _has_shared_listing_identity(msg_a: Dict[str, Any], msg_b: Dict[str, Any]) -> bool:
     t1 = _normalize_message_text(msg_a.get("raw_text", ""))
     t2 = _normalize_message_text(msg_b.get("raw_text", ""))
     if not t1 or not t2:
         return False
-    codes1 = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", t1))
-    codes2 = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", t2))
-    return bool(codes1 and codes2 and (codes1 & codes2))
+    codes1 = _extract_listing_codes(t1)
+    codes2 = _extract_listing_codes(t2)
+    if not (codes1 and codes2 and (codes1 & codes2)):
+        return False
+    locs1 = _extract_listing_locations(t1)
+    locs2 = _extract_listing_locations(t2)
+    if locs1 and locs2:
+        has_overlap = any(loc in t2 for loc in locs1) or any(loc in t1 for loc in locs2)
+        if not has_overlap:
+            return False
+    return True
 
 
 def _is_time_compatible(
@@ -514,10 +559,8 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
         or is_onboarding_or_policy_notice(text)
     ):
         # Ngoại trừ tin hô hào trích dẫn chính mã/địa chỉ đang gom ảnh (call-to-action cuối bài)
-        norm_text = _normalize_message_text(text)
-        norm_target = _normalize_message_text(current_target_text)
-        codes_msg = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_text))
-        codes_target = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_target))
+        codes_msg = _extract_listing_codes(text)
+        codes_target = _extract_listing_codes(current_target_text)
         if is_sales_push_notice(text) and codes_msg and codes_target and (codes_msg & codes_target):
             return False
         return True
@@ -525,15 +568,43 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
     norm_text = _normalize_message_text(text)
     norm_target = _normalize_message_text(current_target_text)
 
+    # Cùng một nội dung bài đăng (hoặc chỉ khác phần tên người gửi/reaction bọc ngoài) -> không phải ranh giới khác
+    if norm_text == norm_target:
+        return False
+    if (
+        len(norm_target) >= 40
+        and norm_target in norm_text
+        and len(norm_text) - len(norm_target) <= 45
+        and not _has_multiple_listing_addresses(text)
+    ):
+        return False
+    if (
+        len(norm_text) >= 40
+        and norm_text in norm_target
+        and len(norm_target) - len(norm_text) <= 45
+        and not _has_multiple_listing_addresses(current_target_text)
+    ):
+        return False
+
     # 1. Bảng giá dịch vụ của tòa nhà khác hoặc bài độc lập
     if re.search(r"\bbảng\s*giá(?:\s*dịch\s*vụ)?\b", norm_text):
         target_first_line = norm_target.splitlines()[0] if norm_target.splitlines() else ""
         if "bảng giá" not in target_first_line:
             return True
 
-    # 2. Mã tin (ví dụ Ts496 vs Ts975, NVH389 vs NVH401)
-    codes_msg = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_text))
-    codes_target = set(re.findall(r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b", norm_target))
+    # 2. Mã tin (ví dụ Ts496 vs Ts975, NVH389 vs NVH401) và kiểm tra xung đột địa chỉ khi dùng chung mã giỏ hàng (NH434, Q23...)
+    codes_msg = _extract_listing_codes(norm_text)
+    codes_target = _extract_listing_codes(norm_target)
+    locs_msg = _extract_listing_locations(norm_text)
+    locs_target = _extract_listing_locations(norm_target)
+    has_loc_conflict = False
+    if locs_msg and locs_target:
+        has_overlap = any(loc in norm_target for loc in locs_msg) or any(loc in norm_text for loc in locs_target)
+        if not has_overlap:
+            has_loc_conflict = True
+    if has_loc_conflict:
+        return True
+
     same_listing_code = bool(codes_msg and codes_target and (codes_msg & codes_target))
     if codes_msg and codes_target and not same_listing_code:
         return True
@@ -551,32 +622,7 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
             if re.search(pattern, norm_text):
                 return True
 
-    # 4. So sánh địa chỉ / tên ngõ / tên đường chi tiết
-    def _extract_locations(t_str: str) -> set:
-        locs = set()
-        for m in re.findall(r"(?:địa\s*chỉ|dia\s*chi)\s*[:\-]?\s*([^\n\r\.\–\-]+)", t_str):
-            clean = m.strip()
-            for part in clean.split(","):
-                part_clean = part.strip()
-                if len(part_clean) >= 4 and not re.fullmatch(r"số\s*\d+[a-z]?", part_clean):
-                    locs.add(part_clean)
-        for m in re.findall(
-            r"\b(?:ngõ|ngách|đường|phố|hẻm)\s+([0-9a-z\s/]{3,30}?)(?=[,\n\.\-\(\)]|\s+(?:oto|ô\s*tô|oto\s*đỗ|giá|p\d|phòng|$))",
-            t_str,
-        ):
-            loc_clean = m.strip()
-            if len(loc_clean) >= 3 and not re.fullmatch(r"\d+", loc_clean):
-                locs.add(loc_clean)
-        return locs
-
-    locs_msg = _extract_locations(norm_text)
-    locs_target = _extract_locations(norm_target)
-    if locs_msg and locs_target:
-        has_overlap = any(loc in norm_target for loc in locs_msg) or any(loc in norm_text for loc in locs_target)
-        if not has_overlap:
-            return True
-
-    # 5. Tin nhắn có mô tả giá + loại phòng/diện tích riêng (>= 25 ký tự) không phải nhãn trục ngắn
+    # 4. Ngưỡng mô tả giá + loại phòng/diện tích riêng (>= 25 ký tự) không phải nhãn trục ngắn
     is_short_axis = bool(
         len(norm_text) <= 65
         and (
@@ -590,7 +636,7 @@ def _is_different_listing_boundary(text: str, current_target_text: str) -> bool:
             re.search(r"\b(?:phòng|phong|studio|1n1k|2n1k|duplex|ccmn|căn hộ|can ho|\d+\s*m2|tầng\s*\d|tang\s*\d)\b", norm_text)
         )
         if has_price_signal and has_room_signal:
-            if not (codes_msg and codes_target and (codes_msg & codes_target)):
+            if not same_listing_code:
                 return True
 
     return False
@@ -603,7 +649,11 @@ def _attach_preceding_images(
     pending_messages = []
     paired_messages = []
     unmatched_messages = []
-    for source_message in messages:
+    for msg_idx, source_message in enumerate(messages):
+        if source_message.get("_is_duplicate_listing"):
+            # Bài phòng cũ đã tồn tại trong DB -> hủy pending_messages thuộc bài cũ này (không đẩy vào unmatched)
+            pending_messages = []
+            continue
         if source_message.get("_is_boundary_only"):
             if pending_messages:
                 unmatched = _unmatched_image_message(
@@ -648,15 +698,33 @@ def _attach_preceding_images(
                         unmatched_messages.append(unmatched)
                     pending_messages = []
             if message.get("images") or message.get("image_errors"):
-                # Ở nhóm PRECEDING, nếu vừa ghép xong Phòng A và bubble kế tiếp là ảnh/video lẻ của cùng sender_uid
-                # gửi bổ sung ngay lập tức (<= 90s và cùng cụm gộp hoặc trùng mã phòng), gom luôn vào Phòng A.
-                if (
+                has_upcoming_candidate = False
+                for nxt in messages[msg_idx + 1:]:
+                    if nxt.get("_is_boundary_only") or nxt.get("_is_duplicate_listing"):
+                        break
+                    if nxt.get("_is_sender_marker"):
+                        if not _is_sender_compatible(message, nxt):
+                            break
+                        continue
+                    if nxt.get("_is_text_candidate"):
+                        if _is_sender_compatible(message, nxt) and _is_time_compatible(nxt, message, direction="preceding"):
+                            has_upcoming_candidate = True
+                        break
+                has_explicit_same_code = bool(
+                    paired_messages
+                    and _has_shared_listing_identity(paired_messages[-1], message)
+                )
+                can_attach_trailing = (
                     paired_messages
                     and not pending_messages
                     and _has_confirmed_same_sender(paired_messages[-1], message)
                     and (
-                        message.get("_grouped_with_prev")
-                        or _has_shared_listing_identity(paired_messages[-1], message)
+                        has_explicit_same_code
+                        or (
+                            len(paired_messages[-1].get("images", [])) == 0
+                            and not has_upcoming_candidate
+                            and message.get("_grouped_with_prev")
+                        )
                     )
                     and _is_time_compatible(paired_messages[-1], message, direction="following", max_gap_minutes=2)
                     and (
@@ -668,7 +736,8 @@ def _attach_preceding_images(
                         message.get("raw_text", ""),
                         paired_messages[-1].get("raw_text", ""),
                     )
-                ):
+                )
+                if can_attach_trailing:
                     paired_messages[-1]["images"] = _dedupe_images(
                         paired_messages[-1].get("images", []) + message.get("images", []),
                         max_images=max_images,
@@ -790,6 +859,9 @@ def _attach_following_images(
         group_name and _is_group_in_set(group_name, STICKER_SEPARATOR_GROUPS)
     )
 
+    skip_following_of_duplicate = False
+    duplicate_anchor_msg = None
+
     def _flush_leading_orphans():
         if not leading_orphan_images:
             return
@@ -801,8 +873,10 @@ def _attach_following_images(
             unmatched_messages.append(unmatched)
         leading_orphan_images.clear()
 
-    for source_message in messages:
+    for msg_idx, source_message in enumerate(messages):
         if source_message.get("_is_sticker_separator"):
+            skip_following_of_duplicate = False
+            duplicate_anchor_msg = None
             if current_target is not None and (
                 is_sticker_separator_group or len(current_target.get("images", [])) > 0
             ):
@@ -810,13 +884,29 @@ def _attach_following_images(
                 previous_target = None
                 last_attached_time = None
             continue
+        if source_message.get("_is_duplicate_listing"):
+            _flush_leading_orphans()
+            current_target = None
+            previous_target = None
+            last_attached_time = None
+            skip_following_of_duplicate = True
+            duplicate_anchor_msg = source_message
+            continue
         if source_message.get("_is_boundary_only"):
+            skip_following_of_duplicate = False
+            duplicate_anchor_msg = None
             _flush_leading_orphans()
             current_target = None
             previous_target = None
             last_attached_time = None
             continue
         if source_message.get("_is_sender_marker"):
+            if skip_following_of_duplicate and duplicate_anchor_msg is not None and (
+                not _is_sender_compatible(duplicate_anchor_msg, source_message)
+                or not _is_time_compatible(duplicate_anchor_msg, source_message, direction="following")
+            ):
+                skip_following_of_duplicate = False
+                duplicate_anchor_msg = None
             if leading_orphan_images and (
                 not _is_sender_compatible(leading_orphan_images[-1], source_message)
                 or not _is_time_compatible(source_message, leading_orphan_images[-1], direction="preceding")
@@ -833,8 +923,39 @@ def _attach_following_images(
         message = dict(source_message)
         message["images"] = list(source_message.get("images", []))
         message["image_errors"] = list(source_message.get("image_errors", []))
+        if skip_following_of_duplicate and not message.get("_is_text_candidate", False):
+            if (
+                duplicate_anchor_msg is not None
+                and _is_sender_compatible(duplicate_anchor_msg, message)
+                and _is_time_compatible(duplicate_anchor_msg, message, direction="following")
+                and not _is_different_listing_boundary(
+                    message.get("raw_text", ""),
+                    duplicate_anchor_msg.get("raw_text", ""),
+                )
+            ):
+                # Bỏ qua ảnh đi kèm phòng cũ đã quét ở lần trước
+                continue
+            skip_following_of_duplicate = False
+            duplicate_anchor_msg = None
         if message.get("_is_text_candidate", False):
-            if leading_orphan_images and not message.get("images"):
+            skip_following_of_duplicate = False
+            duplicate_anchor_msg = None
+            has_following_own_images = False
+            for nxt in messages[msg_idx + 1:]:
+                if nxt.get("_is_boundary_only") or nxt.get("_is_duplicate_listing") or nxt.get("_is_text_candidate"):
+                    break
+                if nxt.get("_is_sticker_separator"):
+                    if is_sticker_separator_group:
+                        break
+                    continue
+                if nxt.get("_is_sender_marker"):
+                    if not _is_sender_compatible(message, nxt):
+                        break
+                    continue
+                if (nxt.get("images") or nxt.get("image_errors")) and _is_sender_compatible(message, nxt) and _is_time_compatible(message, nxt, direction="following"):
+                    has_following_own_images = True
+                    break
+            if leading_orphan_images and not message.get("images") and not has_following_own_images:
                 valid_orphans = [
                     orp for orp in leading_orphan_images
                     if (
@@ -861,6 +982,35 @@ def _attach_following_images(
             current_target = paired_messages[-1]
             last_attached_time = current_target.get("_msg_time")
         elif current_target is not None:
+            # Nếu Phòng A (current_target) chưa có ảnh, gặp ảnh mở cụm .chat-item mới (_grouped_with_prev=False)
+            # mà ngay sau đó (cùng cụm gộp, <= 60s) là bài chữ Phòng B chưa có ảnh riêng -> nhường cho Phòng B
+            if (
+                len(current_target.get("images", [])) == 0
+                and (message.get("images") or message.get("image_errors"))
+                and not message.get("_grouped_with_prev")
+                and not message.get("grouped_with_prev")
+            ):
+                yield_to_next_room = False
+                for nxt in messages[msg_idx + 1:]:
+                    if nxt.get("_is_boundary_only") or nxt.get("_is_duplicate_listing") or nxt.get("_is_sticker_separator"):
+                        break
+                    if nxt.get("_is_text_candidate"):
+                        if (
+                            (nxt.get("_grouped_with_prev") or nxt.get("grouped_with_prev"))
+                            and _is_sender_compatible(message, nxt)
+                            and _is_time_compatible(nxt, message, direction="preceding", max_gap_minutes=1)
+                            and not nxt.get("images")
+                        ):
+                            yield_to_next_room = True
+                        break
+                    if not (nxt.get("_grouped_with_prev") or nxt.get("grouped_with_prev")):
+                        break
+                if yield_to_next_room:
+                    current_target = None
+                    previous_target = None
+                    last_attached_time = None
+                    leading_orphan_images.append(message)
+                    continue
             raw_text = message.get("raw_text", "")
             msg_t = message.get("_msg_time")
             inter_bubble_ok = True
@@ -989,6 +1139,10 @@ def _propagate_grouped_senders(messages: List[Dict[str, Any]], is_preceding: boo
                 msg["sender"] = last_name
             if last_uid and not msg.get("_sender_uid"):
                 msg["_sender_uid"] = last_uid
+        else:
+            # Bắt đầu cụm tin mới nhưng không đọc được tên/UID -> reset để không kế thừa nhầm người gửi trước
+            last_name = ""
+            last_uid = ""
         if last_uid and not msg.get("_sender_uid") and cur_uid == last_uid:
             msg["_sender_uid"] = last_uid
 
@@ -1058,11 +1212,12 @@ def _prepare_group_messages(
         if skey:
             last_known_key = skey
             streams[skey].append(item)
-        elif item.get("_is_boundary_only"):
+        elif item.get("_is_boundary_only") or item.get("_is_duplicate_listing"):
             for k in stream_order:
                 streams[k].append(dict(item))
         else:
-            adj_key = next_known_keys[idx] if is_prec else last_known_key
+            is_grouped = bool(item.get("_grouped_with_prev") or item.get("grouped_with_prev"))
+            adj_key = (next_known_keys[idx] if is_prec else last_known_key) if is_grouped else ""
             if not adj_key:
                 adj_key = "__generic__"
                 if adj_key not in streams:
@@ -1138,6 +1293,7 @@ def _pair_page_images_with_messages(
     page_images: List[Dict[str, Any]],
     bubble_records: List[Dict[str, Any]],
     room_messages: List[Dict[str, Any]],
+    existing_room_image_hashes: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     max_images = _get_max_images_per_room()
     norm_group = _normalize_group_label(group_name)
@@ -1155,12 +1311,15 @@ def _pair_page_images_with_messages(
         for message in room_messages
         if message.get("_bubble_index") is not None
     }
-    assigned_image_keys = set()
+    assigned_image_keys = set(existing_room_image_hashes or set())
     for message in room_messages:
         for existing_img in message.get("images", []):
             key = _image_content_hash(existing_img) or existing_img.get("path") or existing_img.get("source_url")
             if key:
                 assigned_image_keys.add(key)
+            p_str = existing_img.get("path") or ""
+            if p_str:
+                assigned_image_keys.add(Path(p_str).stem)
 
     generic_senders = {"", "thành viên nhóm", "zalo", "người dùng"}
     sorted_records = sorted(bubble_records, key=lambda x: x.get("bubble_index") or 0)
@@ -1317,6 +1476,15 @@ def _pair_page_images_with_messages(
         return None
 
     for image in page_images:
+        pre_hash = _image_content_hash(image)
+        pre_path = image.get("path") or ""
+        pre_stem = Path(pre_path).stem if pre_path else ""
+        if (
+            (pre_hash and pre_hash in assigned_image_keys)
+            or (pre_stem and pre_stem in assigned_image_keys)
+            or (pre_path and pre_path in assigned_image_keys)
+        ):
+            continue
         source_text = image.get("source_text", "")
         normalized_source = _normalize_message_text(source_text)
         target = None
@@ -1339,10 +1507,17 @@ def _pair_page_images_with_messages(
             target = target_for_bubble_index(source_bubble_index)
 
         if target is None and not has_source_bubble_index:
+            norm_clean_fb = re.sub(
+                r"\b\d{1,2}:\d{2}(?::\d{2})?\b|/-[a-z]+|:[()><oODPpdSshH=~-]+|<3|\[hình ảnh\]|\[image\]",
+                "",
+                normalized_source,
+                flags=re.IGNORECASE,
+            ).strip()
             matching_records = [
                 record
                 for record in bubble_records
                 if normalized_source
+                and norm_clean_fb
                 and _normalize_message_text(record.get("raw_text"))
                 == normalized_source
             ]

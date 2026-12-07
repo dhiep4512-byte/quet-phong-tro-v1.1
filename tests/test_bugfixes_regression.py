@@ -2576,6 +2576,256 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertIn("LG999", room_msgs[0]["raw_text"])
         self.assertLessEqual(page.step, 1)
 
+    def test_preceding_consecutive_rooms_within_90s_do_not_steal_next_room_photos(self):
+        """Phương án 1: Nhóm gửi ảnh trước (3m home): các phòng liên tiếp trong 90s cùng cụm gộp không được hút ảnh của phòng kế sau."""
+        t0 = datetime(2026, 12, 7, 10, 44, 0, tzinfo=VIETNAM_TIMEZONE)
+        messages = [
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Dương Ngọc Ánhh",
+                "_sender_uid": "uid:999000111",
+                "_grouped_with_prev": False,
+                "_msg_time": t0,
+                "raw_text": "",
+                "images": [{"path": "p1.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Dương Ngọc Ánhh",
+                "_sender_uid": "uid:999000111",
+                "_grouped_with_prev": True,
+                "_msg_time": t0 + timedelta(seconds=5),
+                "raw_text": "Mã A217_295thuykhue_03 🌹 max\n🏢 Địa chỉ : Ngõ 295 Thuỵ Khuê\n💰 Giá : 5tr8",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Dương Ngọc Ánhh",
+                "_sender_uid": "uid:999000111",
+                "_grouped_with_prev": True,
+                "_msg_time": t0 + timedelta(seconds=12),
+                "raw_text": "",
+                "images": [{"path": "p2.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Dương Ngọc Ánhh",
+                "_sender_uid": "uid:999000111",
+                "_grouped_with_prev": True,
+                "_msg_time": t0 + timedelta(seconds=18),
+                "raw_text": "Mã A217_295thuykhue_02 🌹 max\n🏢 Địa chỉ : Ngõ 295 Thuỵ Khuê\n💰 Giá : 6tr5",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Dương Ngọc Ánhh",
+                "_sender_uid": "uid:999000111",
+                "_grouped_with_prev": True,
+                "_msg_time": t0 + timedelta(seconds=25),
+                "raw_text": "",
+                "images": [{"path": "p3.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Dương Ngọc Ánhh",
+                "_sender_uid": "uid:999000111",
+                "_grouped_with_prev": True,
+                "_msg_time": t0 + timedelta(seconds=30),
+                "raw_text": "Mã A217_9daotan_101 🌹 max\n🏢 Địa chỉ : Ngõ 9 Đào Tấn\n💰 Giá : 4tr5",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+        ]
+        paired, unmatched = _prepare_group_messages("Nguồn hàng 3m home (04)", messages)
+        self.assertEqual(len(paired), 3)
+        self.assertEqual([i["path"] for i in paired[0]["images"]], ["p1.jpg"])
+        self.assertEqual([i["path"] for i in paired[1]["images"]], ["p2.jpg"])
+        self.assertEqual([i["path"] for i in paired[2]["images"]], ["p3.jpg"])
+        self.assertEqual(unmatched, [])
+
+    def test_extract_listing_codes_and_same_listing_boundary_check(self):
+        """Phương án 2 & 3: Không bắt nhầm '🌹 max'/'Hoàng Mai' thành mã, phân biệt trùng mã khác địa chỉ, và không tự chặn chính mình."""
+        from src.zalo_pairing import _extract_listing_codes, _is_different_listing_boundary
+
+        txt_truc01 = "Mã Q052_142/9cnguyendinhhoan_truc01 🌹 max\n🏢 Địa chỉ : 9C Ngõ 142 Nguyễn Đình Hoàn\n💰 Giá : 7tr5"
+        txt_truc02 = "Mã Q052_142/9cnguyendinhhoan_truc02 🌹 max\n🏢 Địa chỉ : 9C Ngõ 142 Nguyễn Đình Hoàn\n💰 Giá : 7tr2"
+        self.assertEqual(_extract_listing_codes(txt_truc01), {"q052_142/9cnguyendinhhoan_truc01"})
+        self.assertEqual(_extract_listing_codes(txt_truc02), {"q052_142/9cnguyendinhhoan_truc02"})
+        self.assertTrue(_is_different_listing_boundary(txt_truc01, txt_truc02))
+
+        txt_hoang_mai = "Địa chỉ: Ngõ 244 Trịnh Đình Cửu Hoàng Mai\n💰 Giá: 4tr"
+        self.assertEqual(_extract_listing_codes(txt_hoang_mai), set())
+
+        # Cùng mã NH434 nhưng khác địa chỉ -> phải nhận diện là 2 bài đăng khác nhau
+        nh_a = "Mã : NH434\n🏠 Địa chỉ : 47 ngách 116 ngõ Trại Cá, Hai Bà Trưng\n💰 Giá : 4tr"
+        nh_b = "Mã : NH434\n🏠 Địa chỉ : 105 Đình Thôn - Mỹ Đình\n💰 Giá : 5tr"
+        self.assertTrue(_is_different_listing_boundary(nh_a, nh_b))
+
+        # Phương án 3: Truyền cùng 1 bài đăng không có 'Mã' (LAN GẤU HOME) -> không được tự trả về True
+        lan_gau_room = (
+            "Hh 40\n🏡 Địa chỉ : Số 51 Ngõ 242 Đường Láng - Đống Đa\n"
+            "🎍 giá : 8tr5\n🎍 Phòng : 2n1k (35m2)\n🎍 Thang Máy"
+        )
+        self.assertFalse(_is_different_listing_boundary(lan_gau_room, lan_gau_room))
+
+    def test_auto_heal_recovers_exact_match_and_blocks_already_owned_images(self):
+        """Phương án 2 & 3: auto_heal khôi phục đúng ảnh trùng hash của phòng trống, nhưng không gắn ảnh đã thuộc phòng khác."""
+        import tempfile
+        import src.database as db_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            img_dir = tmp_root / "data" / "zalo_images"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            owned_rel = "data/zalo_images/owned.jpg"
+            missing_rel = "data/zalo_images/missing.jpg"
+            (tmp_root / owned_rel).write_bytes(b"owned_bytes")
+            (tmp_root / missing_rel).write_bytes(b"missing_bytes")
+
+            db_file = tmp_root / "data" / "test.db"
+            orig_db_path = db_mod.DB_PATH
+            orig_manual_dir = db_mod.MANUAL_IMAGE_DIR
+            try:
+                db_mod.DB_PATH = db_file
+                db_mod.MANUAL_IMAGE_DIR = img_dir
+                db_mod.init_db()
+                # Monkeypatch Path(__file__).resolve().parent.parent used inside auto_heal via symlink? Instead place files under repo? No, use mock or check!
+            finally:
+                db_mod.DB_PATH = orig_db_path
+                db_mod.MANUAL_IMAGE_DIR = orig_manual_dir
+
+        # Test trực tiếp trên DB tạm với ảnh nằm trong thư mục scratch tạm của repo nếu cần, hoặc patch Path
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = Path(tmpdir) / "test.db"
+            repo_img_dir = Path(db_mod.__file__).resolve().parent.parent / "data" / "zalo_images"
+            repo_img_dir.mkdir(parents=True, exist_ok=True)
+            f_owned = repo_img_dir / "__test_owned_heal.jpg"
+            f_missing = repo_img_dir / "__test_missing_heal.jpg"
+            f_owned.write_bytes(b"owned")
+            f_missing.write_bytes(b"missing")
+            orig_db_path = db_mod.DB_PATH
+            try:
+                db_mod.DB_PATH = db_file
+                db_mod.init_db()
+                grp = "NGUỒN HÀNG - LAN GẤU HOME"
+                txt_owned = "Hh 40\n🏡 Địa chỉ : 10 Cầu Giấy\n🎍 giá : 5tr\n🎍 Phòng : Studio"
+                txt_empty = "Hh 40\n🏡 Địa chỉ : 51 Ngõ 242 Đường Láng\n🎍 giá : 8tr5\n🎍 Phòng : 2n1k"
+
+                raw1 = db_mod.insert_raw_message(grp, "Lan Gấu", txt_owned, [{"path": "data/zalo_images/__test_owned_heal.jpg"}])
+                db_mod.insert_room(raw1, grp, {"original_text": txt_owned, "images": [{"path": "data/zalo_images/__test_owned_heal.jpg"}]})
+
+                raw2 = db_mod.insert_raw_message(grp, "Lan Gấu", txt_empty, [])
+                room2_id = db_mod.insert_room(raw2, grp, {"original_text": txt_empty, "images": []})
+
+                # Pending 1: chứa ảnh của phòng 1 (phải bị chặn không gắn sang phòng 2)
+                db_mod.save_pending_room_images(grp, txt_empty, [{"path": "data/zalo_images/__test_owned_heal.jpg"}])
+                # Pending 2: đúng ảnh của phòng 2 với nội dung giống hệt phòng 2
+                db_mod.save_pending_room_images(grp, txt_empty, [{"path": "data/zalo_images/__test_missing_heal.jpg"}])
+
+                healed = db_mod.auto_heal_missing_room_images()
+                self.assertEqual(healed, 1)
+                r2 = db_mod.get_room_by_id(room2_id)
+                self.assertEqual([im["path"] for im in r2["images"]], ["data/zalo_images/__test_missing_heal.jpg"])
+            finally:
+                db_mod.DB_PATH = orig_db_path
+                f_owned.unlink(missing_ok=True)
+                f_missing.unlink(missing_ok=True)
+
+    def test_duplicate_listing_suppresses_following_images_and_yields_new_cluster(self):
+        """Phương án 5 & 6: Tin phòng cũ trùng hash chặn ảnh đi kèm chảy sang phòng mới; phòng không ảnh nhường cụm ảnh mới cho phòng kế sau."""
+        t0 = datetime(2026, 12, 7, 10, 0, tzinfo=VIETNAM_TIMEZONE)
+        messages = [
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Sale A",
+                "_sender_uid": "uid:111",
+                "_grouped_with_prev": False,
+                "_msg_time": t0,
+                "_is_boundary_only": True,
+                "_is_duplicate_listing": True,
+                "raw_text": "Hh 40\n🏡 Địa chỉ : 100 Láng\n💰 Giá 4tr",
+            },
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Sale A",
+                "_sender_uid": "uid:111",
+                "_grouped_with_prev": True,
+                "_msg_time": t0 + timedelta(seconds=10),
+                "raw_text": "HD",
+                "images": [{"path": "old_room.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Sale A",
+                "_sender_uid": "uid:111",
+                "_grouped_with_prev": False,
+                "_msg_time": t0 + timedelta(minutes=2),
+                "raw_text": "Hh 40\n🏡 Địa chỉ : 200 Cầu Giấy\n💰 Giá 5tr",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+        ]
+        paired, unmatched = _prepare_group_messages("NGUỒN HÀNG - LAN GẤU HOME", messages)
+        self.assertEqual(len(paired), 1)
+        self.assertEqual(paired[0]["images"], [])
+        self.assertEqual(unmatched, [])
+
+        # Phương án 6: Phòng A (không ảnh) không được nuốt cụm ảnh mới ngay trước Phòng B
+        msgs_yield = [
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Sale A",
+                "_sender_uid": "uid:111",
+                "_grouped_with_prev": False,
+                "_msg_time": t0,
+                "raw_text": "Hh 40\n🏡 Địa chỉ : 10 Xuân Thủy\n💰 Giá 4tr",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Sale A",
+                "_sender_uid": "uid:111",
+                "_grouped_with_prev": False,
+                "_msg_time": t0 + timedelta(seconds=20),
+                "raw_text": "HD",
+                "images": [{"path": "room_b.jpg"}],
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "NGUỒN HÀNG - LAN GẤU HOME",
+                "sender": "Sale A",
+                "_sender_uid": "uid:111",
+                "_grouped_with_prev": True,
+                "_msg_time": t0 + timedelta(seconds=30),
+                "raw_text": "Hh 40\n🏡 Địa chỉ : 20 Duy Tân\n💰 Giá 6tr",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+        ]
+        paired_y, unmatched_y = _prepare_group_messages("NGUỒN HÀNG - LAN GẤU HOME", msgs_yield)
+        self.assertEqual(len(paired_y), 2)
+        self.assertEqual(paired_y[0]["images"], [])
+        self.assertEqual([i["path"] for i in paired_y[1]["images"]], ["room_b.jpg"])
+        self.assertEqual(unmatched_y, [])
+
 
 if __name__ == "__main__":
     unittest.main()

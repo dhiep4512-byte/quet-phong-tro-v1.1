@@ -354,6 +354,41 @@ def get_existing_message_hashes(group_name: str = None) -> set:
         conn.close()
 
 
+def get_existing_room_image_hashes(group_name: str = None) -> set:
+    """Trả về tập hợp SHA-256 (hoặc stem tên tệp) các ảnh đã gắn cho các phòng trong nhóm."""
+    conn = get_connection()
+    try:
+        if group_name:
+            rows = conn.execute(
+                "SELECT images_json FROM rooms WHERE group_name = ? AND images_json IS NOT NULL AND images_json != '[]'",
+                (group_name.strip(),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT images_json FROM rooms WHERE images_json IS NOT NULL AND images_json != '[]'"
+            ).fetchall()
+        hashes = set()
+        for row in rows:
+            try:
+                imgs = json.loads(row[0] or "[]")
+            except Exception:
+                continue
+            for img in imgs:
+                if isinstance(img, dict):
+                    if img.get("sha256"):
+                        hashes.add(str(img["sha256"]))
+                    p_str = img.get("path") or ""
+                    if p_str:
+                        hashes.add(Path(p_str).stem)
+                elif isinstance(img, str) and img:
+                    hashes.add(Path(img).stem)
+        return hashes
+    except Exception:
+        return set()
+    finally:
+        conn.close()
+
+
 def _image_aliases(image):
     if isinstance(image, dict):
         return [
@@ -1038,52 +1073,71 @@ def auto_heal_missing_room_images() -> int:
             ORDER BY id DESC
         """).fetchall()
 
+        from src.zalo_pairing import (
+            _extract_listing_codes,
+            _has_multiple_listing_addresses,
+            _is_chat_page_transcript,
+            _is_different_listing_boundary,
+        )
+
+        # Thu thập toàn bộ đường dẫn/stem ảnh đã thuộc về các phòng trong DB để tránh gắn trùng
+        assigned_paths_by_group = {}
+        for r_row in cur.execute(
+            "SELECT group_name, images_json FROM rooms WHERE images_json IS NOT NULL AND images_json != '[]'"
+        ).fetchall():
+            g_key = r_row["group_name"] or ""
+            g_set = assigned_paths_by_group.setdefault(g_key, set())
+            try:
+                for r_im in json.loads(r_row["images_json"] or "[]"):
+                    if isinstance(r_im, dict) and r_im.get("path"):
+                        g_set.add(r_im["path"])
+                        g_set.add(Path(r_im["path"]).stem)
+            except Exception:
+                pass
+        consumed_pending_ids = set()
+
         healed_count = 0
         for room in empty_rooms:
             room_id = room["id"]
             group_name = room["group_name"]
             created_at = room["created_at"]
             raw_id = room["raw_message_id"]
+            group_assigned = assigned_paths_by_group.setdefault(group_name or "", set())
 
             pendings = cur.execute("""
                 SELECT id, raw_text, images_json 
                 FROM pending_room_images 
                 WHERE group_name = ? 
-                AND status != 'dismissed'
-                AND (room_id IS NULL OR room_id = ?)
+                AND status = 'pending'
+                AND room_id IS NULL
                 AND raw_text != ''
                 ORDER BY id ASC
-            """, (group_name, room_id)).fetchall()
+            """, (group_name,)).fetchall()
 
             room_orig_text = room["original_text"] or ""
             room_hash = compute_hash(room_orig_text, group_name) if room_orig_text else ""
-            room_codes = set(
-                re.findall(
-                    r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b",
-                    room_orig_text.casefold(),
-                )
-            )
+            room_codes = _extract_listing_codes(room_orig_text)
 
             matched_images = []
             matched_pending_ids = []
             for p in pendings:
+                if p["id"] in consumed_pending_ids:
+                    continue
                 p_text = (p["raw_text"] if "raw_text" in p.keys() else "") or ""
                 if not p_text.strip():
                     continue
+                if _is_chat_page_transcript(p_text) or _has_multiple_listing_addresses(p_text):
+                    continue
+                p_codes = _extract_listing_codes(p_text)
+                if len(p_codes) >= 2 and not (room_codes and p_codes <= room_codes):
+                    continue
                 p_hash = compute_hash(p_text, group_name)
-                p_codes = set(
-                    re.findall(
-                        r"\b(?:mã|ma)\s*[:\-]?\s*([a-z0-9_\-]+)\b",
-                        p_text.casefold(),
-                    )
-                )
                 is_exact_match = bool(room_hash and p_hash == room_hash)
                 is_code_match = bool(room_codes and p_codes and (room_codes & p_codes))
                 if not (is_exact_match or is_code_match):
                     continue
-                if room_orig_text:
+                if room_orig_text and not is_exact_match:
                     try:
-                        from src.zalo_collector import _is_different_listing_boundary
                         if _is_different_listing_boundary(p_text, room_orig_text):
                             continue
                     except Exception:
@@ -1093,7 +1147,10 @@ def auto_heal_missing_room_images() -> int:
                     added_for_p = False
                     for img in p_imgs:
                         if isinstance(img, dict) and img.get("path"):
-                            img_path = Path(__file__).resolve().parent.parent / img["path"]
+                            rel_p = img["path"]
+                            if rel_p in group_assigned or Path(rel_p).stem in group_assigned:
+                                continue
+                            img_path = Path(__file__).resolve().parent.parent / rel_p
                             if img_path.is_file():
                                 matched_images.append(img)
                                 added_for_p = True
@@ -1107,9 +1164,11 @@ def auto_heal_missing_room_images() -> int:
                 seen_paths = set()
                 for img in matched_images:
                     p = img.get("path")
-                    if p and p not in seen_paths:
+                    if p and p not in seen_paths and p not in group_assigned and Path(p).stem not in group_assigned:
                         seen_paths.add(p)
                         unique_images.append(img)
+                        group_assigned.add(p)
+                        group_assigned.add(Path(p).stem)
 
                 if unique_images:
                     imgs_json = json.dumps(unique_images, ensure_ascii=False)
@@ -1117,6 +1176,7 @@ def auto_heal_missing_room_images() -> int:
                     if raw_id:
                         cur.execute("UPDATE raw_messages SET images_json = ? WHERE id = ?", (imgs_json, raw_id))
                     for pid in matched_pending_ids:
+                        consumed_pending_ids.add(pid)
                         cur.execute("UPDATE pending_room_images SET status = 'assigned', room_id = ? WHERE id = ?", (room_id, pid))
                     healed_count += 1
 
