@@ -261,6 +261,25 @@ class ListingDetailsDatabaseTests(unittest.TestCase):
         database.clear_last_scan_time()
         self.assertIsNone(database.get_last_scan_time())
 
+    def test_set_last_scan_time_prevents_accidental_rollback_unless_explicit(self):
+        from datetime import datetime, timedelta
+
+        newer = datetime(2026, 12, 7, 10, 0, tzinfo=database.VIETNAM_TIMEZONE)
+        older = newer - timedelta(days=10)
+
+        database.set_last_scan_time("Nhóm Rollback", newer)
+        # Mặc định allow_rollback=False: không cho phép tụt lùi mốc
+        returned = database.set_last_scan_time("Nhóm Rollback", older)
+        self.assertEqual(returned, newer)
+        self.assertEqual(database.get_last_scan_time("Nhóm Rollback"), newer)
+
+        # Khi allow_rollback=True (người dùng đặt lại mốc thủ công): cho phép ghi đè
+        returned_explicit = database.set_last_scan_time(
+            "Nhóm Rollback", older, allow_rollback=True
+        )
+        self.assertEqual(returned_explicit, older)
+        self.assertEqual(database.get_last_scan_time("Nhóm Rollback"), older)
+
     def test_triggers_block_ignorable_rooms_and_pending_images(self):
         raw_id = database.insert_raw_message("Nhóm", "Người gửi", "Tin nhắn test")
         conn = database.get_connection()

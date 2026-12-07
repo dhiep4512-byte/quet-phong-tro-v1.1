@@ -196,17 +196,33 @@ def get_last_scan_time(group_name: Optional[str] = None) -> Optional[datetime]:
 
 
 def set_last_scan_time(
-    group_name: Optional[str] = None, scan_time: Optional[datetime] = None
+    group_name: Optional[str] = None,
+    scan_time: Optional[datetime] = None,
+    allow_rollback: bool = False,
 ) -> datetime:
-    """Lưu thời điểm ấn nút quét gần nhất."""
+    """Lưu thời điểm quét gần nhất (mặc định không cho phép tự kéo lùi mốc cũ hơn mốc đã lưu)."""
     target = group_name.strip() if group_name else "__global__"
     if scan_time is None:
         scan_time = datetime.now(VIETNAM_TIMEZONE)
     elif scan_time.tzinfo is None:
         scan_time = scan_time.replace(tzinfo=VIETNAM_TIMEZONE)
-    iso_str = scan_time.isoformat()
     conn = get_connection()
     try:
+        if not allow_rollback:
+            row = conn.execute(
+                "SELECT last_scanned_at FROM scan_tracking WHERE group_name = ?",
+                (target,),
+            ).fetchone()
+            if row and row["last_scanned_at"]:
+                try:
+                    existing_dt = datetime.fromisoformat(row["last_scanned_at"])
+                    if existing_dt.tzinfo is None:
+                        existing_dt = existing_dt.replace(tzinfo=VIETNAM_TIMEZONE)
+                    if scan_time <= existing_dt:
+                        return existing_dt
+                except Exception:
+                    pass
+        iso_str = scan_time.isoformat()
         conn.execute(
             """
             INSERT INTO scan_tracking (group_name, last_scanned_at, updated_at)

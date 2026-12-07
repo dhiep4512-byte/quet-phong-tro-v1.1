@@ -1,8 +1,11 @@
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import src.database as _db_mod
 from src.zalo_collector import (
     ZaloCollector,
     _is_chat_page_transcript,
@@ -11,6 +14,24 @@ from src.zalo_collector import (
     _group_label_is_truncated_match,
     _safe_print,
 )
+
+_TEST_TMP_DIR = None
+_ORIG_DB_PATH = _db_mod.DB_PATH
+
+
+def setUpModule():
+    global _TEST_TMP_DIR
+    _TEST_TMP_DIR = tempfile.TemporaryDirectory()
+    _db_mod.DB_PATH = Path(_TEST_TMP_DIR.name) / "test_collector_retry.db"
+    _db_mod.init_db()
+
+
+def tearDownModule():
+    global _TEST_TMP_DIR
+    _db_mod.DB_PATH = _ORIG_DB_PATH
+    if _TEST_TMP_DIR is not None:
+        _TEST_TMP_DIR.cleanup()
+        _TEST_TMP_DIR = None
 
 
 class FakeLocator:

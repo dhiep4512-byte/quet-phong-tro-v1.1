@@ -1,7 +1,13 @@
 import time
+from datetime import datetime
 import schedule
 from config import load_config
-from src.database import save_pending_room_images
+from src.database import (
+    save_pending_room_images,
+    get_last_scan_time,
+    set_last_scan_time,
+    VIETNAM_TIMEZONE,
+)
 from src.zalo_collector import ZaloCollector
 from src.workflow import process_single_message
 
@@ -14,6 +20,7 @@ def job():
         
     print(f"\n[Scheduler] Bắt đầu chu kỳ quét Zalo: {len(groups)} nhóm...")
     try:
+        scan_started_at = datetime.now(VIETNAM_TIMEZONE)
         collector = ZaloCollector(headless=config.get("zalo_headless", True))
         stats = {
             "scanned": 0,
@@ -85,6 +92,20 @@ def job():
             on_message=process_scanned_message,
             on_unmatched_images=save_unmatched_images,
         )
+        failed_groups = {
+            m.get("group_name")
+            for m in messages
+            if m.get("processing_error") or m.get("retry_error")
+        }
+        for g in groups:
+            if g not in failed_groups:
+                set_last_scan_time(g, scan_started_at)
+        if not failed_groups:
+            group_times = [t for g in groups if (t := get_last_scan_time(g)) is not None]
+            set_last_scan_time(
+                "__global__",
+                min(group_times) if group_times else scan_started_at,
+            )
         for message in messages:
             for image_error in message.get("image_errors", []):
                 print(

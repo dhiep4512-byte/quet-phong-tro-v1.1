@@ -1,9 +1,14 @@
+import os
 import sys
+import tempfile
 import types
 import unittest
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import src.database as _db_mod
+import src.zalo_pairing as _zp_mod
 from src.database import VIETNAM_TIMEZONE, compute_hash
 from src.local_processor import (
     LocalProcessor,
@@ -11,6 +16,27 @@ from src.local_processor import (
     parse_zalo_message_time,
 )
 from src.zalo_collector import ZaloCollector, _pair_page_images_with_messages, _prepare_group_messages
+
+_TEST_TMP_DIR = None
+_ORIG_DB_PATH = _db_mod.DB_PATH
+_ORIG_LOG_FN = _zp_mod._log_image_issue
+
+
+def setUpModule():
+    global _TEST_TMP_DIR
+    _TEST_TMP_DIR = tempfile.TemporaryDirectory()
+    _db_mod.DB_PATH = Path(_TEST_TMP_DIR.name) / "test_regression.db"
+    _db_mod.init_db()
+    _zp_mod._log_image_issue = lambda *args, **kwargs: None
+
+
+def tearDownModule():
+    global _TEST_TMP_DIR
+    _db_mod.DB_PATH = _ORIG_DB_PATH
+    _zp_mod._log_image_issue = _ORIG_LOG_FN
+    if _TEST_TMP_DIR is not None:
+        _TEST_TMP_DIR.cleanup()
+        _TEST_TMP_DIR = None
 
 
 class BugfixRegressionTests(unittest.TestCase):
@@ -2369,6 +2395,186 @@ class BugfixRegressionTests(unittest.TestCase):
             "Giá: 7.5 triệu/tháng\n"
         )
         self.assertEqual(_extract_address(raw), "")
+
+    def test_existing_room_streak_ignores_non_listing_chatter_and_stops_scroll(self):
+        """Tin hội thoại không phải phòng trọ xen giữa không được reset bộ đếm dừng cuộn,
+        và tin trùng kế thừa giờ cũ hơn since_cutoff vẫn dừng cuộn đúng."""
+        since_time = datetime(2026, 12, 6, 20, 0, 0, tzinfo=VIETNAM_TIMEZONE)
+        t_old = datetime(2026, 12, 6, 19, 30, 0, tzinfo=VIETNAM_TIMEZONE)
+        group = "NGUỒN HÀNG - LAN GẤU HOME"
+
+        old_rooms = [
+            f"Mã LG{i}\n🏠 Địa chỉ: Ngõ {10 + i} Cầu Giấy\n💰 Giá 4tr{i}"
+            for i in range(5)
+        ]
+        chatter = "Mọi người check lại giúp em bảng hàng chiều nay với ạ"
+        new_room = "Mã LG999\n🏠 Địa chỉ: Ngõ 99 Xuân Thủy\n💰 Giá 5tr2\n20:30"
+        existing = {compute_hash(t, group) for t in old_rooms}
+
+        class FakeLoc:
+            def __init__(self, sel, items=None):
+                self.sel = sel
+                self.items = items or []
+
+            @property
+            def first(self):
+                return self
+
+            def count(self):
+                return 1 if self.sel == "#contact-search-input" else 0
+
+            def is_visible(self):
+                return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
+
+            def all(self):
+                items = self.items() if callable(self.items) else self.items
+                if self.sel.startswith("exact:"):
+                    return [self]
+                if self.sel.startswith(".message-view"):
+                    return items
+                return []
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+            def click(self, **kwargs):
+                return None
+
+            def fill(self, *args, **kwargs):
+                return None
+
+        class SimpleB:
+            def __init__(self, uid, text, dom_t=""):
+                self.uid = uid
+                self.text = text
+                self.dom_t = dom_t
+
+            def inner_text(self, **kwargs):
+                return self.text
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def scroll_into_view_if_needed(self, **kwargs):
+                return None
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+        # Thứ tự từ trên xuống dưới: tin rất cũ (không được quét) -> 5 phòng cũ xen tin hội thoại -> 1 phòng mới
+        very_old = SimpleB("b_very_old", "Mã OLD0\n🏠 Địa chỉ: Ngõ 1 Láng\n💰 Giá 3tr")
+        mid_old = [
+            SimpleB("b0", old_rooms[0], t_old.strftime("%H:%M")),
+            SimpleB("b1", old_rooms[1]),
+            SimpleB("b_chat", chatter),
+            SimpleB("b2", old_rooms[2]),
+            SimpleB("b3", old_rooms[3]),
+            SimpleB("b4", old_rooms[4]),
+        ]
+        b_new = SimpleB("b_new", new_room, "20:30")
+
+        class ScrollTestPage:
+            def __init__(self):
+                self.step = 0
+                self.scroll_top = 1200
+                self.keyboard = MagicMock()
+                self.request = MagicMock()
+                self.mouse = MagicMock()
+
+            def goto(self, *args, **kwargs):
+                return None
+
+            def wait_for_timeout(self, ms):
+                return None
+
+            def evaluate(self, script, arg=None):
+                if "anchorTop" in script:
+                    self.step += 1
+                    before = self.scroll_top
+                    self.scroll_top = max(0, before - 400)
+                    return {"before": before, "after": self.scroll_top, "step": 400}
+                if "topKey" in script:
+                    return {"count": 4, "topKey": f"k_{self.step}", "sh": 1600, "st": self.scroll_top}
+                if isinstance(arg, str) and arg.startswith(".message-view"):
+                    if self.step == 0:
+                        cur = [mid_old[3], mid_old[4], b_new]
+                    elif self.step == 1:
+                        cur = mid_old + [b_new]
+                    else:
+                        cur = [very_old] + mid_old
+                    return [
+                        {
+                            "skip": False,
+                            "uid": b.uid,
+                            "qid": "",
+                            "frameId": "",
+                            "scanUid": b.uid,
+                            "rectTop": idx * 100,
+                            "inViewport": True,
+                            "dateLabel": "06/12/2026" if b is b_new else "",
+                            "nextDateLabel": "",
+                            "sender": "Lan Gấu",
+                            "senderUid": "111",
+                            "groupedWithPrev": False,
+                            "domTime": b.dom_t,
+                            "isGroupTime": False,
+                            "imgSrcs": [],
+                            "albumTileCount": 0,
+                            "rawText": b.text,
+                            "nonQuoteText": b.text,
+                            "hasExpandBtn": False,
+                            "hasMedia": False,
+                            "allImgsReady": True,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                            "plusCount": 0,
+                        }
+                        for idx, b in enumerate(cur)
+                    ]
+                return None
+
+            def locator(self, sel):
+                if sel.startswith(".message-view"):
+                    return FakeLoc(sel, lambda: [mid_old[3], mid_old[4], b_new] if self.step == 0 else (mid_old + [b_new] if self.step == 1 else [very_old] + mid_old))
+                return FakeLoc(sel, [])
+
+            def get_by_text(self, text, exact=False):
+                return FakeLoc(f"exact:{text}", [b_new])
+
+            def screenshot(self, **kwargs):
+                return None
+
+        page = ScrollTestPage()
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=existing
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=since_time
+        ), patch.object(ZaloCollector, "_save_message_images", return_value=([], [])):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages([group])
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(len(room_msgs), 1)
+        self.assertIn("LG999", room_msgs[0]["raw_text"])
+        self.assertLessEqual(page.step, 1)
 
 
 if __name__ == "__main__":

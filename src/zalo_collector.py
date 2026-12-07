@@ -210,10 +210,48 @@ class ZaloCollector:
         return ""
 
     @staticmethod
+    def _is_room_listing_candidate(text: str) -> bool:
+        """Kiểm tra tin nhắn văn bản có thực sự chứa tín hiệu bài đăng phòng trọ hay không."""
+        norm_candidate = _normalize_message_text(text)
+        has_price = bool(
+            re.search(
+                r"(?:\b\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr|m|k)(?:\s*\d{1,2})?\b|\b\d{1,3}(?:[.,]\d{3}){2,}\b|\bgiá\s*[:\-]?\s*\d)",
+                norm_candidate,
+            )
+        )
+        has_addr = bool(
+            re.search(
+                r"\b(?:địa chỉ|dia chi|đ/c|đc|ngõ|ngo|ngách|ngach|phố|pho|đường|duong|quận|quan|huyện|huyen|phường|phuong|số\s*\d|hẻm|hem|tòa|toa|kđg|chung cư|"
+                r"cầu giấy|đống đa|thanh xuân|hoàng mai|hai bà trưng|ba đình|hoàn kiếm|tây hồ|long biên|nam từ liêm|bắc từ liêm|hà đông|"
+                r"bình thạnh|gò vấp|tân bình|tân phú|phú nhuận|thủ đức|quận\s*\d+)\b",
+                norm_candidate,
+            )
+            or re.search(r"(?:🏠|🏡|📍|🏢|⛳|🏩|🗺|📌|🚩)\s*[^\n]{4,}", text)
+        )
+        has_room = bool(
+            re.search(
+                r"\b(?:phòng trọ|phong tro|phòng|phong|studio|\d+n\d+k|\d+k\d+n|\d+pn|gác xép|gac xep|gác lửng|gac lung|ccmn|căn hộ|can ho|duplex|homestay|khép kín|khep kin|kk|p\.?\d+|cho thuê|cho thue|trống|\d+\s*m2)\b",
+                norm_candidate,
+            )
+        )
+        has_code = bool(
+            re.search(r"\b(?:mã\s*[:\-]?\s*[a-z0-9]+|hh\s*[:\-]?\s*\d+)\b", norm_candidate)
+            or any(em in text for em in ("🌹", "🌷", "🌺"))
+        )
+        return bool(
+            (has_price and has_addr)
+            or (has_addr and (has_room or has_code))
+            or (has_code and (has_price or has_room))
+            or (has_room and ("thuê" in norm_candidate or "thue" in norm_candidate))
+            or "tin cho thuê phòng" in norm_candidate
+        )
+
+    @staticmethod
     def _read_indexeddb_group_metadata(
         page,
         group_id_token: str,
         since_ms: Optional[int] = None,
+        resume_keys: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Đọc thụ động metadata tin nhắn (sendDttm, fromUid, originMsgType, msgId) từ IndexedDB zdb_* của Zalo Web."""
         if not group_id_token or not callable(getattr(page, "evaluate", None)):
@@ -223,84 +261,108 @@ class ZaloCollector:
                 r"""async (args) => {
                     const targetGroup = (args && args.groupToken) ? String(args.groupToken) : '';
                     const sinceMs = (args && typeof args.sinceMs === 'number') ? args.sinceMs : 0;
+                    const resumeKeys = (args && args.resumeKeys && typeof args.resumeKeys === 'object') ? args.resumeKeys : {};
                     if (!targetGroup || typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
                         return {};
                     }
-                    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve({}), 2500));
-                    const readPromise = (async () => {
-                        const dbs = await indexedDB.databases();
-                        const zdbInfos = (dbs || []).filter(d => d && d.name && d.name.startsWith('zdb_'));
-                        const byTsUid = {};
-                        const byMsgId = {};
-                        let newestTs = 0;
-                        let oldestTs = 0;
-                        let count = 0;
-                        for (const dbInfo of zdbInfos) {
-                            const db = await new Promise((resolve) => {
-                                try {
-                                    const req = indexedDB.open(dbInfo.name);
-                                    req.onsuccess = () => resolve(req.result);
-                                    req.onerror = () => resolve(null);
-                                    req.onblocked = () => resolve(null);
-                                } catch (e) { resolve(null); }
-                            });
-                            if (!db) continue;
+                    const deadline = Date.now() + 2400;
+                    const dbs = await indexedDB.databases();
+                    const zdbInfos = (dbs || []).filter(d => d && d.name && d.name.startsWith('zdb_'));
+                    const byTsUid = {};
+                    const byMsgId = {};
+                    const lastCursorKeys = {};
+                    let newestTs = 0;
+                    let oldestTs = 0;
+                    let count = 0;
+                    for (const dbInfo of zdbInfos) {
+                        if (Date.now() >= deadline || count >= 600) break;
+                        const db = await new Promise((resolve) => {
                             try {
-                                const storeNames = Array.from(db.objectStoreNames || []);
-                                const candidateStores = storeNames.filter(n => /msg|chat/i.test(n));
-                                const storesToCheck = candidateStores.length > 0 ? candidateStores : storeNames;
-                                for (const sName of storesToCheck) {
-                                    try {
-                                        const tx = db.transaction(sName, 'readonly');
-                                        const store = tx.objectStore(sName);
-                                        await new Promise((resolve) => {
-                                            let scanned = 0;
-                                            const req = store.openCursor(null, 'prev');
-                                            req.onsuccess = (ev) => {
-                                                const cursor = ev.target.result;
-                                                if (!cursor || count >= 600 || scanned >= 4000) {
-                                                    resolve();
-                                                    return;
-                                                }
-                                                scanned++;
-                                                const val = cursor.value;
-                                                if (val && typeof val === 'object') {
-                                                    const toUid = String(val.toUid || val.idTo || val.threadId || '');
-                                                    if (toUid === targetGroup || (toUid && targetGroup.endsWith(toUid))) {
-                                                        const rawTs = Number(val.sendDttm || val.serverTime || val.ts || 0);
-                                                        const fromUid = String(val.fromUid || val.uidFrom || '').trim();
-                                                        const msgId = String(val.msgId || val.globalMsgId || '').trim();
-                                                        const cliMsgId = String(val.cliMsgId || '').trim();
-                                                        const originMsgType = String(val.originMsgType || val.msgType || '').trim();
-                                                        if (rawTs > 1577836800000) {
-                                                            if (rawTs > newestTs) newestTs = rawTs;
-                                                            if (!oldestTs || rawTs < oldestTs) oldestTs = rawTs;
-                                                            const meta = { sendDttm: rawTs, fromUid, msgId, cliMsgId, originMsgType };
-                                                            if (fromUid) byTsUid[rawTs + '_' + fromUid] = meta;
-                                                            if (msgId) byMsgId[msgId] = meta;
-                                                            count++;
-                                                            if (sinceMs > 0 && rawTs < sinceMs - 1800000 && count >= 30) {
-                                                                resolve();
-                                                                return;
-                                                            }
+                                const req = indexedDB.open(dbInfo.name);
+                                req.onsuccess = () => resolve(req.result);
+                                req.onerror = () => resolve(null);
+                                req.onblocked = () => resolve(null);
+                            } catch (e) { resolve(null); }
+                        });
+                        if (!db) continue;
+                        try {
+                            const storeNames = Array.from(db.objectStoreNames || []);
+                            const candidateStores = storeNames.filter(n => /msg|chat/i.test(n));
+                            const storesToCheck = candidateStores.length > 0 ? candidateStores : storeNames;
+                            for (const sName of storesToCheck) {
+                                if (Date.now() >= deadline || count >= 600) break;
+                                try {
+                                    const tx = db.transaction(sName, 'readonly');
+                                    const store = tx.objectStore(sName);
+                                    const idxNames = Array.from(store.indexNames || []);
+                                    const groupIdxName = idxNames.find(n => /^(?:toUid|idTo|threadId)$/i.test(n));
+                                    const storeKeyId = dbInfo.name + '::' + sName;
+                                    const prevResumeKey = resumeKeys[storeKeyId];
+                                    await new Promise((resolve) => {
+                                        let scanned = 0;
+                                        let req;
+                                        if (groupIdxName && !prevResumeKey) {
+                                            try {
+                                                req = store.index(groupIdxName).openCursor(IDBKeyRange.only(targetGroup), 'prev');
+                                            } catch (e) {
+                                                req = store.openCursor(null, 'prev');
+                                            }
+                                        } else {
+                                            let range = null;
+                                            if (prevResumeKey !== undefined && prevResumeKey !== null) {
+                                                try { range = IDBKeyRange.upperBound(prevResumeKey, true); } catch (e) { range = null; }
+                                            }
+                                            req = store.openCursor(range, 'prev');
+                                        }
+                                        req.onsuccess = (ev) => {
+                                            const cursor = ev.target.result;
+                                            if (!cursor || count >= 600 || scanned >= 5000 || Date.now() >= deadline) {
+                                                resolve();
+                                                return;
+                                            }
+                                            scanned++;
+                                            if (!groupIdxName) {
+                                                lastCursorKeys[storeKeyId] = cursor.primaryKey;
+                                            }
+                                            const val = cursor.value;
+                                            if (val && typeof val === 'object') {
+                                                const toUid = String(val.toUid || val.idTo || val.threadId || '');
+                                                if (toUid === targetGroup || (toUid && targetGroup.endsWith(toUid))) {
+                                                    const rawTs = Number(val.sendDttm || val.serverTime || val.ts || 0);
+                                                    const fromUid = String(val.fromUid || val.uidFrom || '').trim();
+                                                    const msgId = String(val.msgId || val.globalMsgId || '').trim();
+                                                    const cliMsgId = String(val.cliMsgId || '').trim();
+                                                    const originMsgType = String(val.originMsgType || val.msgType || '').trim();
+                                                    if (rawTs > 1577836800000) {
+                                                        if (rawTs > newestTs) newestTs = rawTs;
+                                                        if (!oldestTs || rawTs < oldestTs) oldestTs = rawTs;
+                                                        const meta = { sendDttm: rawTs, fromUid, msgId, cliMsgId, originMsgType };
+                                                        if (fromUid) {
+                                                            byTsUid[rawTs + '_' + fromUid] = meta;
+                                                            if (cliMsgId) byTsUid[cliMsgId + '_' + fromUid] = meta;
+                                                        }
+                                                        if (msgId) byMsgId[msgId] = meta;
+                                                        count++;
+                                                        if (sinceMs > 0 && rawTs < sinceMs - 1800000 && count >= 30) {
+                                                            resolve();
+                                                            return;
                                                         }
                                                     }
                                                 }
-                                                cursor.continue();
-                                            };
-                                            req.onerror = () => resolve();
-                                        });
-                                    } catch (e) {}
-                                }
-                            } finally {
-                                try { db.close(); } catch (e) {}
+                                            }
+                                            cursor.continue();
+                                        };
+                                        req.onerror = () => resolve();
+                                    });
+                                } catch (e) {}
                             }
+                        } finally {
+                            try { db.close(); } catch (e) {}
                         }
-                        return { by_ts_uid: byTsUid, by_msg_id: byMsgId, newest_ts: newestTs, oldest_ts: oldestTs, count };
-                    })();
-                    return await Promise.race([readPromise, timeoutPromise]);
+                    }
+                    return { by_ts_uid: byTsUid, by_msg_id: byMsgId, last_cursor_keys: lastCursorKeys, newest_ts: newestTs, oldest_ts: oldestTs, count };
                 }""",
-                {"groupToken": group_id_token, "sinceMs": since_ms},
+                {"groupToken": group_id_token, "sinceMs": since_ms, "resumeKeys": resume_keys or {}},
             )
             return res if isinstance(res, dict) else {}
         except Exception:
@@ -424,6 +486,7 @@ class ZaloCollector:
                     if not group_name:
                         continue
                     
+                    group_scan_started_at = datetime.now(VIETNAM_TIMEZONE)
                     existing_hashes = (
                         get_existing_message_hashes(group_name)
                         if (skip_existing and _retry_only is None and _retry_groups is None)
@@ -471,14 +534,14 @@ class ZaloCollector:
                         bubble_context_limit = max(
                             1, max_messages_per_group * 3
                         )
-                        # Khi có mốc quét trước (group_since_time), cho phép cuộn sâu tới 300 lần
-                        # để không bao giờ bị dừng non trước khi chạm mốc thời gian cũ.
-                        scroll_attempts = (
-                            300
-                            if group_since_time is not None
-                            else min(12, max(3, (bubble_context_limit + 9) // 10))
-                        )
                         now_vn = datetime.now(VIETNAM_TIMEZONE)
+                        # Khi có mốc quét trước (group_since_time), cho phép cuộn sâu tới 200 lần (hoặc 80 nếu mốc cách > 48h)
+                        # để không dừng non trước mốc cũ nhưng vẫn có trần an toàn tránh cuộn vô tận.
+                        if group_since_time is not None:
+                            age_hours = (now_vn - group_since_time).total_seconds() / 3600.0
+                            scroll_attempts = 80 if age_hours > 48 else 200
+                        else:
+                            scroll_attempts = min(12, max(3, (bubble_context_limit + 9) // 10))
 
                         # Đảm bảo khung chat ở vị trí đáy ổn định trước khi đọc ngày tham chiếu và thu thập cuốn chiếu từ dưới lên
                         try:
@@ -616,7 +679,8 @@ class ZaloCollector:
                                     message_selector,
                                 ) or []
                                 if bottom_candidates:
-                                    consecutive_existing = 0
+                                    consecutive_existing_timed = 0
+                                    consecutive_existing_any = 0
                                     for item in reversed(bottom_candidates):
                                         b_txt = (item.get("text") or item.get("rawText") or "").strip()
                                         if len(b_txt) >= 15 and not is_ignorable_message(b_txt) and not _is_image_attachment_metadata(b_txt):
@@ -629,14 +693,16 @@ class ZaloCollector:
                                                         b_dom_time = parse_zalo_message_time(dom_t_str, reference_dt=chat_ref_dt)
                                                     if b_dom_time is None:
                                                         b_dom_time = parse_zalo_message_time(b_txt, reference_dt=chat_ref_dt)
-                                                    if b_dom_time is None or b_dom_time >= since_cutoff:
+                                                    if b_dom_time is not None and b_dom_time >= since_cutoff:
                                                         break
-                                                consecutive_existing += 1
-                                                if consecutive_existing >= 3:
-                                                    _safe_print(f"[Zalo] Nhóm '{group_name}': 3 tin mới nhất liên tiếp đã được quét ở lần trước, dừng cuộn.")
+                                                consecutive_existing_any += 1
+                                                if since_cutoff is None or b_dom_time is not None:
+                                                    consecutive_existing_timed += 1
+                                                if consecutive_existing_timed >= 3 or consecutive_existing_any >= 5:
+                                                    _safe_print(f"[Zalo] Nhóm '{group_name}': {max(consecutive_existing_timed, consecutive_existing_any)} tin mới nhất liên tiếp đã được quét ở lần trước, dừng cuộn.")
                                                     scroll_attempts = 0
                                                     break
-                                            else:
+                                            elif self._is_room_listing_candidate(b_txt):
                                                 break
                             except Exception:
                                 pass
@@ -685,6 +751,7 @@ class ZaloCollector:
                         active_date_label_dt = None
                         cutoff_checked_keys = set()
                         consecutive_existing_in_scroll = 0
+                        unknown_time_existing_streak = 0
                         existing_checked_keys = set()
                         running_ref_dt = chat_ref_dt
                         last_seen_b_time = None
@@ -1006,10 +1073,17 @@ class ZaloCollector:
                                             idb_refreshed_this_step = True
                                             idb_refresh_count += 1
                                             since_ms = int(since_cutoff.timestamp() * 1000) if since_cutoff is not None else None
-                                            fresh_idb = self._read_indexeddb_group_metadata(page, group_id_token, since_ms=since_ms) or {}
+                                            fresh_idb = self._read_indexeddb_group_metadata(
+                                                page,
+                                                group_id_token,
+                                                since_ms=since_ms,
+                                                resume_keys=idb_meta.get("last_cursor_keys"),
+                                            ) or {}
                                             if fresh_idb:
                                                 idb_meta.setdefault("by_msg_id", {}).update(fresh_idb.get("by_msg_id") or {})
                                                 idb_meta.setdefault("by_ts_uid", {}).update(fresh_idb.get("by_ts_uid") or {})
+                                                if fresh_idb.get("last_cursor_keys"):
+                                                    idb_meta["last_cursor_keys"] = fresh_idb["last_cursor_keys"]
                                                 by_msg = idb_meta["by_msg_id"]
                                                 by_ts_uid = idb_meta["by_ts_uid"]
                                                 if msg_id_tok and msg_id_tok in by_msg:
@@ -1171,6 +1245,23 @@ class ZaloCollector:
                                                         in_preceding_grace = True
 
                                             if not in_preceding_grace:
+                                                if existing_hashes and bubble_key not in existing_checked_keys:
+                                                    chk_txt = (non_quote_text or pre_text).strip()
+                                                    if (
+                                                        len(chk_txt) >= 15
+                                                        and not is_ignorable_message(chk_txt)
+                                                        and not _is_image_attachment_metadata(chk_txt)
+                                                        and self._is_room_listing_candidate(chk_txt)
+                                                    ):
+                                                        existing_checked_keys.add(bubble_key)
+                                                        if compute_hash(chk_txt, group_name) in existing_hashes:
+                                                            consecutive_existing_in_scroll += 1
+                                                            if consecutive_existing_in_scroll + unknown_time_existing_streak >= 5:
+                                                                _safe_print(
+                                                                    f"[Zalo] Nhóm '{group_name}': Gặp {consecutive_existing_in_scroll + unknown_time_existing_streak} tin phòng liên tiếp đã quét ở lần trước, dừng cuộn."
+                                                                )
+                                                                reached_since_time = True
+                                                                break
                                                 if is_reliable_time and bubble_key not in cutoff_checked_keys:
                                                     cutoff_checked_keys.add(bubble_key)
                                                     older_timed_streak += 1
@@ -1333,6 +1424,7 @@ class ZaloCollector:
                                         len(text) >= 15
                                         and not is_ignorable_message(text)
                                         and not _is_image_attachment_metadata(text)
+                                        and self._is_room_listing_candidate(text)
                                     )
 
                                     is_duplicate_hash = (
@@ -1344,13 +1436,17 @@ class ZaloCollector:
                                     if is_text_candidate and existing_hashes and bubble_key not in existing_checked_keys:
                                         existing_checked_keys.add(bubble_key)
                                         if is_duplicate_hash:
-                                            # Chỉ đếm vào chuỗi dừng cuộn khi tin trùng không mới hơn mốc thời gian since_cutoff
                                             if since_cutoff is None or (b_time is not None and b_time < since_cutoff):
                                                 consecutive_existing_in_scroll += 1
+                                                unknown_time_existing_streak = 0
+                                            elif b_time is None:
+                                                unknown_time_existing_streak += 1
                                             else:
                                                 consecutive_existing_in_scroll = 0
+                                                unknown_time_existing_streak = 0
                                         else:
                                             consecutive_existing_in_scroll = 0
+                                            unknown_time_existing_streak = 0
 
                                     if is_duplicate_hash:
                                         duplicate_img_urls.update(
@@ -1386,8 +1482,10 @@ class ZaloCollector:
                                                 "_scan_uid": scan_uid,
                                             }
                                         )
-                                        if consecutive_existing_in_scroll >= 5:
-                                            _safe_print(f"[Zalo] Nhóm '{group_name}': Gặp {consecutive_existing_in_scroll} tin nhắn liên tiếp đã quét ở lần trước, dừng cuộn.")
+                                        if consecutive_existing_in_scroll + unknown_time_existing_streak >= 5:
+                                            _safe_print(
+                                                f"[Zalo] Nhóm '{group_name}': Gặp {consecutive_existing_in_scroll + unknown_time_existing_streak} tin phòng liên tiếp đã quét ở lần trước, dừng cuộn."
+                                            )
                                             reached_since_time = True
                                             break
                                         continue
@@ -1658,41 +1756,8 @@ class ZaloCollector:
                                             )
                                         continue
 
-                                    if is_text_candidate:
-                                        norm_candidate = _normalize_message_text(text)
-                                        has_price = bool(
-                                            re.search(
-                                                r"(?:\b\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr|m|k)(?:\s*\d{1,2})?\b|\b\d{1,3}(?:[.,]\d{3}){2,}\b|\bgiá\s*[:\-]?\s*\d)",
-                                                norm_candidate,
-                                            )
-                                        )
-                                        has_addr = bool(
-                                            re.search(
-                                                r"\b(?:địa chỉ|dia chi|đ/c|đc|ngõ|ngo|ngách|ngach|phố|pho|đường|duong|quận|quan|huyện|huyen|phường|phuong|số\s*\d|hẻm|hem|tòa|toa|kđg|chung cư|"
-                                                r"cầu giấy|đống đa|thanh xuân|hoàng mai|hai bà trưng|ba đình|hoàn kiếm|tây hồ|long biên|nam từ liêm|bắc từ liêm|hà đông|"
-                                                r"bình thạnh|gò vấp|tân bình|tân phú|phú nhuận|thủ đức|quận\s*\d+)\b",
-                                                norm_candidate,
-                                            )
-                                            or re.search(r"(?:🏠|🏡|📍|🏢|⛳|🏩|🗺|📌|🚩)\s*[^\n]{4,}", text)
-                                        )
-                                        has_room = bool(
-                                            re.search(
-                                                r"\b(?:phòng trọ|phong tro|phòng|phong|studio|\d+n\d+k|\d+k\d+n|\d+pn|gác xép|gac xep|gác lửng|gac lung|ccmn|căn hộ|can ho|duplex|homestay|khép kín|khep kin|kk|p\.?\d+|cho thuê|cho thue|trống|\d+\s*m2)\b",
-                                                norm_candidate,
-                                            )
-                                        )
-                                        has_code = bool(
-                                            re.search(r"\b(?:mã\s*[:\-]?\s*[a-z0-9]+|hh\s*[:\-]?\s*\d+)\b", norm_candidate)
-                                            or any(em in text for em in ("🌹", "🌷", "🌺"))
-                                        )
-                                        if not (
-                                            (has_price and has_addr)
-                                            or (has_addr and (has_room or has_code))
-                                            or (has_code and (has_price or has_room))
-                                            or (has_room and ("thuê" in norm_candidate or "thue" in norm_candidate))
-                                            or "tin cho thuê phòng" in norm_candidate
-                                        ):
-                                            is_text_candidate = False
+                                    if is_text_candidate and not self._is_room_listing_candidate(text):
+                                        is_text_candidate = False
 
                                     is_sticker_sep = (
                                         (bool(snap.get("hasSticker")) or is_sticker_from_idb)
@@ -2332,18 +2397,25 @@ class ZaloCollector:
                                 if _retry_only is None and is_candidate and (image_errors or should_retry):
                                     retry_keys.add(message_key)
                                 
-                        # Cập nhật thời gian quét cuối cùng cho nhóm hiện tại
-                        # Chỉ cập nhật khi có timestamp thực tế từ tin nhắn, tránh đẩy mốc lên now() nếu vòng quét bị sót.
+                        # Cập nhật thời gian quét cuối cùng cho nhóm hiện tại khi không có lỗi retry.
                         try:
-                            parsed_times = [
-                                m.get("_msg_time") or parse_zalo_message_time(m.get("raw_text", ""), reference_dt=chat_ref_dt)
-                                for m in group_messages
-                                if not m.get("_is_cutoff_skip")
-                            ]
-                            new_ts = max((t for t in parsed_times if t is not None), default=None)
-                            if new_ts is not None:
-                                set_last_scan_time(group_name=group_name, scan_time=new_ts)
-                                _safe_print(f"[Zalo] Đã lưu mốc thời gian quét nhóm {group_name}: {new_ts.strftime('%Y-%m-%d %H:%M:%S')}")
+                            group_has_retry = (group_name in retry_groups) or any(
+                                k[0] == group_name for k in retry_keys
+                            )
+                            if not group_has_retry:
+                                parsed_times = [
+                                    m.get("_msg_time") or parse_zalo_message_time(m.get("raw_text", ""), reference_dt=chat_ref_dt)
+                                    for m in group_messages
+                                    if not m.get("_is_cutoff_skip")
+                                ]
+                                new_ts = max((t for t in parsed_times if t is not None), default=None)
+                                target_ts = (
+                                    max(new_ts, group_scan_started_at)
+                                    if new_ts is not None
+                                    else group_scan_started_at
+                                )
+                                set_last_scan_time(group_name=group_name, scan_time=target_ts)
+                                _safe_print(f"[Zalo] Đã lưu mốc thời gian quét nhóm {group_name}: {target_ts.strftime('%Y-%m-%d %H:%M:%S')}")
                         except Exception as te:
                             _safe_print(f"[Zalo] Không thể lưu scan_tracking cho nhóm {group_name}: {te}")
                     except Exception as ge:

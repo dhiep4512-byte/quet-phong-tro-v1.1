@@ -214,10 +214,14 @@ with tab1:
         last_scan_time = max(group_scan_times) if group_scan_times else global_scan_time
         if global_scan_time and last_scan_time and global_scan_time > last_scan_time:
             last_scan_time = global_scan_time
+        oldest_group_time = min(group_scan_times) if group_scan_times else None
         if last_scan_time:
+            lag_note = ""
+            if oldest_group_time and oldest_group_time < last_scan_time:
+                lag_note = f" (nhóm cũ nhất: `{format_vietnam_datetime(oldest_group_time.isoformat())}`)"
             st.info(
-                f"🕒 **Mốc thời gian lần quét trước**: `{format_vietnam_datetime(last_scan_time.isoformat())}`  \n"
-                "👉 *Hệ thống sẽ chỉ quét các tin mới phát sinh sau mốc này (tránh quét lại tin cũ).*"
+                f"🕒 **Mốc thời gian lần quét trước**: `{format_vietnam_datetime(last_scan_time.isoformat())}`{lag_note}  \n"
+                "👉 *Hệ thống sẽ chỉ quét các tin mới phát sinh sau mốc của từng nhóm (tránh quét lại tin cũ).*"
             )
         else:
             st.caption("ℹ️ *Chưa có mốc quét trước đó. Lần quét đầu tiên sẽ quét các tin nhắn mới nhất.*")
@@ -254,9 +258,9 @@ with tab1:
                     custom_dt = datetime.combine(picked_date, picked_time).replace(
                         tzinfo=VIETNAM_TIMEZONE
                     )
-                    set_last_scan_time("__global__", custom_dt)
+                    set_last_scan_time("__global__", custom_dt, allow_rollback=True)
                     for g in config.get("zalo_target_groups", []):
-                        set_last_scan_time(g, custom_dt)
+                        set_last_scan_time(g, custom_dt, allow_rollback=True)
                     st.success(
                         f"Đã đặt mốc thời gian quét thành `{format_vietnam_datetime(custom_dt.isoformat())}`!"
                     )
@@ -271,7 +275,6 @@ with tab1:
 
         if btn_scan:
             scan_started_at = datetime.now(VIETNAM_TIMEZONE)
-            since_time = None if force_rescan else last_scan_time
             scan_status = st.status("Đang kết nối Zalo Web và đọc tin nhắn từ các nhóm...", expanded=False)
             scan_stats = {
                 "scanned": 0,
@@ -434,22 +437,21 @@ with tab1:
                         skip_existing=not force_rescan,
                         since_timestamp=None,
                     )
-                    # Chỉ cập nhật mốc thời gian ấn nút quét cho các nhóm không có lỗi và chưa được cập nhật mốc tin mới nhất
+                    # Cập nhật mốc thời gian quét cho tất cả các nhóm không bị lỗi (kể cả khi chỉ có ảnh chờ xác nhận)
                     failed_groups = {
                         m.get("group_name")
                         for m in msgs
                         if m.get("processing_error") or m.get("retry_error")
                     }
-                    groups_with_msgs = {m.get("group_name") for m in msgs if m.get("raw_text")}
                     for g in groups:
-                        if g not in failed_groups and g not in groups_with_msgs:
+                        if g not in failed_groups:
                             set_last_scan_time(g, scan_started_at)
                     if not failed_groups:
                         group_times = [t for g in groups if (t := get_last_scan_time(g)) is not None]
-                        if len(msgs) == 0 or not group_times:
-                            set_last_scan_time("__global__", scan_started_at)
-                        else:
-                            set_last_scan_time("__global__", min(group_times))
+                        set_last_scan_time(
+                            "__global__",
+                            min(group_times) if group_times else scan_started_at,
+                        )
 
                     # L\u01b0u th\u1ed1ng k\u00ea l\u1ea7n qu\u00e9t
                     update_scan_session(
@@ -485,9 +487,9 @@ with tab1:
 
                     if len(msgs) == 0:
                         scan_status.update(label="Hoàn thành: Không có tin nhắn mới.", state="complete")
-                        if since_time:
+                        if not force_rescan and last_scan_time:
                             st.info(
-                                f"✅ Đã quét xong các nhóm! Không có tin nhắn mới nào phát sinh kể từ lần quét trước ({format_vietnam_datetime(since_time.isoformat())})."
+                                f"✅ Đã quét xong các nhóm! Không có tin nhắn mới nào phát sinh kể từ lần quét trước ({format_vietnam_datetime(last_scan_time.isoformat())})."
                             )
                         else:
                             st.warning("⚠️ Không tìm thấy tin nhắn mới nào. Vui lòng kiểm tra lại danh sách tên nhóm trong Tab 'Cài Đặt Hệ Thống' có khớp chính xác với tên nhóm Zalo bạn đã tham gia không nhé!")
