@@ -540,7 +540,7 @@ def _extract_price(raw_text: str) -> str:
     # 1. Tìm giá trực tiếp ngay sau các từ khóa chỉ giá (ví dụ: giá duplex 6.200.000 đ, giá 3tr5, giá 4.5tr)
     keyword_price = re.search(
         r"(?:giá|gia|price|thuê|thue)\s*(?:phòng|tháng|duplex|studio|ccmn)?\s*[:\-]?\s*"
-        r"(?P<full>\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr|m|k)(?:\s*\d{1,3})?)"
+        r"(?P<full>\d{1,3}(?:[.,]\d{3})+(?!\d)|\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr|k)(?:\s*\d{1,3})?\b)"
         r"(?:\s*(?:đ|d|vnd|vnđ|/tháng|/thang))?",
         raw_text,
         re.IGNORECASE,
@@ -548,7 +548,7 @@ def _extract_price(raw_text: str) -> str:
     if keyword_price:
         val_str = keyword_price.group("full").strip()
         unit_m = re.match(
-            r"(?P<num>\d+(?:[.,]\d+)?)\s*(?P<unit>triệu|trieu|tr|m|k)(?:\s*(?P<suf>\d{1,3}))?",
+            r"(?P<num>\d+(?:[.,]\d+)?)\s*(?P<unit>triệu|trieu|tr|k)(?:\s*(?P<suf>\d{1,3}))?",
             val_str,
             re.IGNORECASE,
         )
@@ -556,9 +556,9 @@ def _extract_price(raw_text: str) -> str:
             num = _parse_number(unit_m.group("num"))
             u = unit_m.group("unit").casefold()
             suf = unit_m.group("suf")
-            if suf and u in {"triệu", "trieu", "tr", "m"}:
+            if suf and u in {"triệu", "trieu", "tr"}:
                 num += Decimal(suf) / Decimal(10 ** len(suf))
-            multiplier = Decimal("1000000") if u in {"triệu", "trieu", "tr", "m"} else Decimal("1000")
+            multiplier = Decimal("1000000") if u in {"triệu", "trieu", "tr"} else Decimal("1000")
             amt = num * multiplier
             if amt >= Decimal("500000"):
                 return _format_price(amt)
@@ -569,7 +569,7 @@ def _extract_price(raw_text: str) -> str:
 
     unit_pattern = re.compile(
         r"(?<!\d)(\d+(?:[.,]\d+)?)\s*"
-        r"(trieu|tr|m|nghin|ngan|k)(?:\s*(\d{1,3}))?\b"
+        r"(trieu|tr|nghin|ngan|k)(?:\s*(\d{1,3}))?\b"
     )
     amount_pattern = re.compile(
         r"(?<!\d)(\d{1,3}(?:[.,]\d{3})+)(?!\d)"
@@ -606,11 +606,11 @@ def _extract_price(raw_text: str) -> str:
             amount = _parse_number(match.group(1))
             unit = match.group(2)
             suffix = match.group(3)
-            if suffix and unit in {"trieu", "tr", "m"}:
+            if suffix and unit in {"trieu", "tr"}:
                 amount += Decimal(suffix) / Decimal(10 ** len(suffix))
             multiplier = (
                 Decimal("1000000")
-                if unit in {"trieu", "tr", "m"}
+                if unit in {"trieu", "tr"}
                 else Decimal("1000")
             )
             total = amount * multiplier

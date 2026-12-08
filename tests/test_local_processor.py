@@ -572,6 +572,41 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
             with self.subTest(msg=msg):
                 self.assertTrue(is_ignorable_message(msg))
 
+    def test_extract_price_ignores_distance_area_and_street_m(self):
+        # Case id 389: (500m ra Nguyễn Trãi) không được nhận nhầm là 500 triệu
+        msg_389 = (
+            "🌹50%         Mã NVH36\n"
+            "🏠Địa chỉ :   Số nhà 42C Ngõ 95 Cự Lộc, Thanh Xuân (500m ra Nguyễn Trãi)\n"
+            "⏰ Trống ở đc luôn\n"
+            "P202 - 6tr5 \n"
+            "P501 - 6tr5 \n"
+            "🔷 2N\n"
+        )
+        res_389 = self.processor.extract_room_info(msg_389)
+        self.assertEqual(res_389["price"], "6.5 triệu/tháng")
+        self.assertEqual(res_389["listing_details"]["fix_price"], 6500000)
+
+        # Case diện tích m2 không bị nhận nhầm thành triệu (35m2 -> 35.2 triệu)
+        msg_area = "💰- căn 1n1k 35m2 - 7,5 triệu/thang\nĐịa chỉ: Đại Linh, Đại Mỗ"
+        res_area = self.processor.extract_room_info(msg_area)
+        self.assertEqual(res_area["price"], "7.5 triệu/tháng")
+        self.assertEqual(res_area["listing_details"]["fix_price"], 7500000)
+
+        # Case 296 Minh Khai sau từ khóa Cho Thuê không bị nhận nhầm thành 296M (296 triệu)
+        msg_street = (
+            "Mã ST915. Cho Thuê CCMN 296 Minh Khai - cách Bách Kinh Xây hơn 1km\n"
+            "💰Giá 4tr2 p502 tầng 5 DT: 30m2\n"
+        )
+        res_street = self.processor.extract_room_info(msg_street)
+        self.assertEqual(res_street["price"], "4.2 triệu/tháng")
+        self.assertEqual(res_street["listing_details"]["fix_price"], 4200000)
+
+        # Case diện tích viết thiếu số 2 (40m có ban công) không bị nhận nhầm là 40 triệu
+        msg_40m = "Địa chỉ: 1194 Đường Láng\nNội thất: 40m có ban công."
+        res_40m = self.processor.extract_room_info(msg_40m)
+        self.assertEqual(res_40m["price"], "")
+        self.assertEqual(res_40m["listing_details"]["fix_price"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
