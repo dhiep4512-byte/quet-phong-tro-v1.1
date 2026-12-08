@@ -84,7 +84,7 @@ def _save_message_images(
                 });
                 const messageNodeSet = new Set(messageNodes);
 
-                const overallDeadline = Date.now() + 5000;
+                const overallDeadline = Date.now() + (includeContext ? 12000 : 7500);
                 const isPlaceholderUrl = (u) => !u || u.startsWith('data:image/svg') || u.includes('R0lGODlhAQAB');
                 const isOutsideViewport = (el) => {
                     const r = el.getBoundingClientRect();
@@ -150,44 +150,50 @@ def _save_message_images(
                         try {
                             tile.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
                         } catch (e) {}
-                        const tileDeadline = Math.min(overallDeadline, Date.now() + 350);
-                        let mountedImg = tile.querySelector('img');
+                        const tileDeadline = Math.min(overallDeadline, Date.now() + 150);
                         while (Date.now() < tileDeadline) {
-                            mountedImg = tile.querySelector('img');
+                            const mountedImg = tile.querySelector('img');
                             if (mountedImg) {
                                 const ms = (mountedImg.currentSrc || mountedImg.getAttribute('src') || '').trim();
                                 if (!isPlaceholderUrl(ms) && mountedImg.complete && mountedImg.naturalWidth > 0) {
                                     break;
                                 }
                             }
-                            await new Promise((resolve) => setTimeout(resolve, 45));
-                        }
-                        if (mountedImg) {
-                            const ms = (mountedImg.currentSrc || mountedImg.getAttribute('src') || '').trim();
-                            if (ms && (ms.startsWith('data:') || ms.startsWith('blob:'))) {
-                                try {
-                                    const dataUrl = ms.startsWith('data:') ? ms : await captureBlobDataUrl(ms, mountedImg);
-                                    const mRect = mountedImg.getBoundingClientRect();
-                                    capturedTileData.set(mountedImg, {
-                                        src: ms,
-                                        embeddedDataUrl: dataUrl,
-                                        width: mountedImg.naturalWidth || mountedImg.width || mRect.width || 0,
-                                        height: mountedImg.naturalHeight || mountedImg.height || mRect.height || 0,
-                                    });
-                                } catch (e) {}
-                            }
+                            await new Promise((resolve) => setTimeout(resolve, 40));
                         }
                     }
-                    const mountDeadline = Math.min(overallDeadline, Date.now() + Math.min(1800, 400 + lazyTiles.length * 100));
+                    const mountDeadline = Math.min(overallDeadline, Date.now() + Math.min(3500, 600 + lazyTiles.length * 250));
                     while (Date.now() < mountDeadline) {
-                        const allMounted = lazyTiles.every((tile) => !!tile.querySelector('img'));
-                        if (allMounted) break;
+                        const allReady = lazyTiles.every((tile) => {
+                            const img = tile.querySelector('img');
+                            if (!img) return false;
+                            const ms = (img.currentSrc || img.getAttribute('src') || '').trim();
+                            return !isPlaceholderUrl(ms) && img.complete && img.naturalWidth > 0;
+                        });
+                        if (allReady) break;
                         await new Promise((resolve) => setTimeout(resolve, 70));
                     }
+                    await Promise.all(lazyTiles.map(async (tile) => {
+                        const mountedImg = tile.querySelector('img');
+                        if (!mountedImg) return;
+                        const ms = (mountedImg.currentSrc || mountedImg.getAttribute('src') || '').trim();
+                        if (ms && (ms.startsWith('data:') || ms.startsWith('blob:'))) {
+                            try {
+                                const dataUrl = ms.startsWith('data:') ? ms : await captureBlobDataUrl(ms, mountedImg);
+                                const mRect = mountedImg.getBoundingClientRect();
+                                capturedTileData.set(mountedImg, {
+                                    src: ms,
+                                    embeddedDataUrl: dataUrl,
+                                    width: mountedImg.naturalWidth || mountedImg.width || mRect.width || 0,
+                                    height: mountedImg.naturalHeight || mountedImg.height || mRect.height || 0,
+                                });
+                            } catch (e) {}
+                        }
+                    }));
                 }
 
                 // Re-query sau khi các ô album đã mount xong thẻ <img> (bỏ qua ảnh nằm trong khung quote)
-                const elements = Array.from(
+                let elements = Array.from(
                     bubble.querySelectorAll(selector)
                 ).filter((el) => !isInsideQuote(el));
                 const needsLazyWait = Date.now() < overallDeadline && elements.some((el) => {
@@ -222,6 +228,9 @@ def _save_message_images(
                         if (allReady) break;
                         await new Promise((resolve) => setTimeout(resolve, 60));
                     }
+                    elements = Array.from(
+                        bubble.querySelectorAll(selector)
+                    ).filter((el) => !isInsideQuote(el));
                 }
 
                 return Promise.all(elements.map(async (element) => {

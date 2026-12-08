@@ -1012,7 +1012,7 @@ class ZaloCollector:
                                             const isAvatarOrIcon = (im) => {
                                                 const s = (im.getAttribute('src') || im.getAttribute('data-src') || '').toLowerCase();
                                                 const cls = (im.className || '').toString().toLowerCase();
-                                                return s.includes('avatar') || s.includes('ava-talk.zadn.vn') || s.includes('emoji') || s.includes('iconlike') || cls.includes('react-icon');
+                                                return s.includes('avatar') || s.includes('ava-talk.zadn.vn') || s.includes('ava-grp-talk.zadn.vn') || s.includes('emoji') || s.includes('iconlike') || cls.includes('react-icon');
                                             };
                                             const contentImgs = imgEls.filter(im => !isStickerOnlyImg(im) && !isAvatarOrIcon(im));
                                             const rawPhotoContainers = skip ? [] : Array.from(el.querySelectorAll('.album__item, .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture, [data-component="photo"], [data-component="album"], [data-component*="image"]')).filter(
@@ -1682,7 +1682,7 @@ class ZaloCollector:
                                                                 const imgs = Array.from(b.querySelectorAll('img')).filter(im => {
                                                                     const s = (im.getAttribute('src') || '').toLowerCase();
                                                                     const cls = (im.className || '').toString().toLowerCase();
-                                                                    return !s.includes('ava-talk.zadn.vn') && !s.includes('iconlike') && !cls.includes('react-icon');
+                                                                    return !s.includes('ava-talk.zadn.vn') && !s.includes('ava-grp-talk.zadn.vn') && !s.includes('iconlike') && !cls.includes('react-icon');
                                                                 });
                                                                 if (imgs.length === 0 && tiles.length === 0) return { allReady: true, readyCount: 0 };
                                                                 let readyCount = 0;
@@ -1778,7 +1778,7 @@ class ZaloCollector:
                                         scanned_bubble_keys_with_media.add(bubble_key)
                                         if scan_uid:
                                             scanned_bubble_keys_with_media.add(scan_uid)
-                                    elif need_media_scan and (album_tile_count > len(images) or image_errors):
+                                    elif need_media_scan and (album_tile_count > len(images) or image_errors or (not is_text_candidate and not images)):
                                         incomplete_media_keys.add(bubble_key)
 
                                     if _is_chat_page_transcript(text):
@@ -2658,7 +2658,8 @@ class ZaloCollector:
                                         f"[Zalo] Message processing failed: {e}"
                                     )
                                 is_candidate = message.get("_is_text_candidate", False)
-                                if (is_candidate and (image_errors or should_retry)) or should_retry:
+                                has_incomplete_media_risk = is_candidate and not message.get("images") and bool(incomplete_media_keys)
+                                if (is_candidate and (image_errors or should_retry or has_incomplete_media_risk)) or should_retry:
                                     group_had_failure = True
                                     if _retry_only is None and is_candidate:
                                         retry_keys.add(message_key)

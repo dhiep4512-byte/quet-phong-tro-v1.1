@@ -3450,6 +3450,92 @@ class BugfixRegressionTests(unittest.TestCase):
         self.assertEqual(unmatched, [])
         self.assertEqual([im["path"] for im in room_msg["images"]], ["long_sender_photo.jpg"])
 
+    def test_room_367_does_not_yield_images_when_next_room_has_following_images(self):
+        from src.zalo_pairing import _prepare_group_messages
+
+        base_t = datetime(2026, 4, 15, 2, 36, 11)
+        messages = [
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "raw_text": "NH422 Số 7 Ngõ 376/39/31 Thuỵ Khuê - Tây Hồ\nGiá 4tr5",
+                "images": [],
+                "_is_text_candidate": True,
+                "_msg_time": base_t,
+                "_grouped_with_prev": False,
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "raw_text": "a\nBùi Thu Hằng",
+                "images": [{"url": f"https://zalo.example/r367_{i}.jpg", "path": f"r367_{i}.jpg"} for i in range(8)],
+                "_is_text_candidate": False,
+                "_msg_time": base_t + timedelta(seconds=2),
+                "_grouped_with_prev": False,
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "raw_text": "NH423 Số 10 Ngõ 12 Đào Tấn - Ba Đình\nGiá 5tr",
+                "images": [],
+                "_is_text_candidate": True,
+                "_msg_time": base_t + timedelta(seconds=6),
+                "_grouped_with_prev": True,
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "raw_text": "",
+                "images": [{"url": "https://zalo.example/r368_0.jpg", "path": "r368_0.jpg"}],
+                "_is_text_candidate": False,
+                "_msg_time": base_t + timedelta(seconds=13),
+                "_grouped_with_prev": True,
+            },
+        ]
+
+        paired, pending = _prepare_group_messages("NEW HOMES 03 🏡", messages)
+        self.assertEqual(len(pending), 0)
+        self.assertEqual(len(paired), 2)
+        self.assertEqual(len(paired[0]["images"]), 8)
+        self.assertEqual(len(paired[1]["images"]), 1)
+
+    def test_unify_sender_identities_bridges_missing_sender_uid(self):
+        from src.zalo_pairing import _prepare_group_messages
+
+        base_t = datetime(2026, 4, 15, 10, 0, 0)
+        messages = [
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Ngọc Ánh",
+                "_sender_uid": "",
+                "raw_text": "Phòng 301 Ngõ 10 Láng Hạ\nGiá 4tr",
+                "images": [],
+                "_is_text_candidate": True,
+                "_msg_time": base_t,
+                "_grouped_with_prev": False,
+            },
+            {
+                "group_name": "Nguồn hàng 3m home (04)",
+                "sender": "Ngọc Ánh",
+                "_sender_uid": "uid_anh_123",
+                "raw_text": "",
+                "images": [{"url": "https://zalo.example/anh_1.jpg", "path": "anh_1.jpg"}],
+                "_is_text_candidate": False,
+                "_msg_time": base_t + timedelta(seconds=5),
+                "_grouped_with_prev": False,
+            },
+        ]
+
+        paired, pending = _prepare_group_messages("Nguồn hàng 3m home (04)", messages)
+        self.assertEqual(len(pending), 0)
+        self.assertEqual(len(paired), 1)
+        self.assertEqual([im["path"] for im in paired[0]["images"]], ["anh_1.jpg"])
+
+    def test_is_ignored_image_url_filters_ava_grp_talk(self):
+        from src.zalo_pairing import is_ignored_image_url
+
+        self.assertTrue(is_ignored_image_url("https://s120-ava-grp-talk.zadn.vn/abc123.jpg"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -141,7 +141,7 @@ def is_ignored_image_url(url: str) -> bool:
         or path.startswith("/api/emoticon/")
         or path.startswith("/images/stickers/")
         or "/ic_pin_" in path
-        or host.endswith(("ava-talk.zadn.vn", "qr-talk.zdn.vn"))
+        or host.endswith(("ava-talk.zadn.vn", "ava-grp-talk.zadn.vn", "qr-talk.zdn.vn"))
         or host == "stc-chat.zdn.vn"
     )
 
@@ -1095,7 +1095,8 @@ def _attach_following_images(
                 and not message.get("grouped_with_prev")
             ):
                 yield_to_next_room = False
-                for nxt in messages[msg_idx + 1:]:
+                for nxt_idx in range(msg_idx + 1, len(messages)):
+                    nxt = messages[nxt_idx]
                     if nxt.get("_is_boundary_only") or nxt.get("_is_duplicate_listing") or nxt.get("_is_sticker_separator"):
                         break
                     if nxt.get("_is_text_candidate"):
@@ -1105,7 +1106,17 @@ def _attach_following_images(
                             and _is_time_compatible(nxt, message, direction="preceding", max_gap_minutes=1)
                             and not nxt.get("images")
                         ):
-                            yield_to_next_room = True
+                            nxt_has_following_own_images = False
+                            for after_nxt in messages[nxt_idx + 1:]:
+                                if after_nxt.get("_is_boundary_only") or after_nxt.get("_is_duplicate_listing") or after_nxt.get("_is_sticker_separator") or after_nxt.get("_is_text_candidate"):
+                                    break
+                                if not (after_nxt.get("_grouped_with_prev") or after_nxt.get("grouped_with_prev")):
+                                    break
+                                if after_nxt.get("images") and _is_sender_compatible(nxt, after_nxt) and _is_time_compatible(nxt, after_nxt, direction="following", max_gap_minutes=1):
+                                    nxt_has_following_own_images = True
+                                    break
+                            if not nxt_has_following_own_images:
+                                yield_to_next_room = True
                         break
                     if not (nxt.get("_grouped_with_prev") or nxt.get("grouped_with_prev")):
                         break
@@ -1277,12 +1288,30 @@ def _propagate_grouped_senders(messages: List[Dict[str, Any]], is_preceding: boo
             next_grouped = bool(msg.get("_grouped_with_prev") or msg.get("grouped_with_prev"))
 
 
+def _unify_sender_identities(messages: List[Dict[str, Any]]) -> None:
+    """Propagate _sender_uid across adjacent/same-name messages when one lacks _sender_uid."""
+    name_to_uids: Dict[str, set] = {}
+    for msg in messages:
+        uid = str(msg.get("_sender_uid") or "").strip()
+        name = str(msg.get("sender_name") or msg.get("author") or msg.get("sender") or "").strip().lower()
+        if uid and name:
+            name_to_uids.setdefault(name, set()).add(uid)
+    for msg in messages:
+        if str(msg.get("_sender_uid") or "").strip():
+            continue
+        name = str(msg.get("sender_name") or msg.get("author") or msg.get("sender") or "").strip().lower()
+        uids = name_to_uids.get(name) if name else None
+        if uids and len(uids) == 1:
+            msg["_sender_uid"] = next(iter(uids))
+
+
 def _prepare_group_messages(
     group_name: str,
     messages: List[Dict[str, Any]],
 ) -> tuple:
     is_prec = _is_group_in_set(group_name, _get_effective_preceding_groups())
     _propagate_grouped_senders(messages, is_preceding=is_prec)
+    _unify_sender_identities(messages)
     distinct_senders = {
         _canonical_sender_key(m)
         for m in messages
