@@ -84,7 +84,7 @@ def _save_message_images(
                 });
                 const messageNodeSet = new Set(messageNodes);
 
-                const overallDeadline = Date.now() + (includeContext ? 12000 : 7500);
+                const overallDeadline = Date.now() + 9000;
                 const isPlaceholderUrl = (u) => !u || u.startsWith('data:image/svg') || u.includes('R0lGODlhAQAB');
                 const isOutsideViewport = (el) => {
                     const r = el.getBoundingClientRect();
