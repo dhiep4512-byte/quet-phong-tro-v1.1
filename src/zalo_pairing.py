@@ -356,20 +356,92 @@ def _dedupe_images(
     return unique_images
 
 
-_REACTION_TOKEN_RE = re.compile(
-    r"(?:^|\s)(?:/-(?:strong|heart|ok|thanks|share|rose|like|love)|:>|:\)|:o|:-\(+|:-h|:-d|;-\)|:-\*|\d+)(?=\s|$)",
+_REACTION_TOKEN_ONLY_RE = re.compile(
+    r"(?:^|\s)(?:/-[A-Za-z]+|:[()><oODPpdSshH=~-]+|<3|(?<!\w):[-=]?[A-Za-z]+|:[()]+)(?=\s|$)",
     re.IGNORECASE,
 )
+_REACTION_TOKEN_RE = re.compile(
+    r"(?:^|\s)(?:/-[A-Za-z]+|:[()><oODPpdSshH=~-]+|<3|(?<!\w):[-=]?[A-Za-z]+|:[()]+|\d+)(?=\s|$)",
+    re.IGNORECASE,
+)
+_UNICODE_REACTION_LINE_RE = re.compile(
+    r"^(?=.*[\U0001F300-\U0001FAFF\u2600-\u27BF])[\s\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\d]+$"
+)
+_EXPAND_BTN_LINE_RE = re.compile(r"^(?:xem\s+thêm|see\s+more)$", re.IGNORECASE)
+
+
+def strip_zalo_ui_noise(text: str, multiline: bool = False) -> str:
+    """Loại bỏ nhiễu giao diện Zalo (thanh reaction, số lượt react, giờ gửi, nút Xem thêm, marker 'a')."""
+    raw = str(text or "").replace("\xa0", " ")
+    if not raw.strip():
+        return ""
+    has_reaction_marker = bool(_REACTION_TOKEN_ONLY_RE.search(raw))
+    raw_lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if raw_lines and raw_lines[0].casefold() == "a":
+        raw_lines.pop(0)
+    # Cắt từ cuối các dòng chỉ gồm reaction, số đếm lượt react, giờ hoặc nút Xem thêm
+    while raw_lines:
+        tail = raw_lines[-1]
+        tail_no_rx = _REACTION_TOKEN_ONLY_RE.sub(" ", tail).strip()
+        tail_no_ts = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "", tail_no_rx).strip()
+        is_react_count = bool(
+            has_reaction_marker
+            and re.fullmatch(r"\d{1,3}", tail_no_ts)
+            and (len(tail_no_ts) <= 2 or len(raw_lines) > 1)
+        )
+        if (
+            not tail_no_ts
+            or is_react_count
+            or _EXPAND_BTN_LINE_RE.match(tail_no_ts)
+            or (len(tail_no_ts) <= 20 and _UNICODE_REACTION_LINE_RE.match(tail_no_ts) and not re.search(r"[A-Za-zÀ-ỹ]", tail_no_ts))
+        ):
+            raw_lines.pop()
+            continue
+        break
+    cleaned_lines = []
+    for line in raw_lines:
+        no_rx = _REACTION_TOKEN_ONLY_RE.sub(" ", line)
+        no_ts = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", no_rx)
+        compact = " ".join(no_ts.split()).strip()
+        if not compact or _EXPAND_BTN_LINE_RE.match(compact):
+            continue
+        cleaned_lines.append(compact)
+    if multiline:
+        return "\n".join(cleaned_lines).strip()
+    return " ".join(cleaned_lines).strip()
 
 
 def _strip_reaction_tokens(text: str) -> str:
     """Loại bỏ các ký tự thanh reaction của Zalo; trả về chuỗi rỗng nếu chỉ là reaction."""
-    cleaned = str(text or "").strip()
-    if not cleaned:
+    raw = str(text or "").replace("\xa0", " ").strip()
+    if not raw:
         return ""
-    stripped = _REACTION_TOKEN_RE.sub(" ", cleaned)
-    stripped = " ".join(stripped.split())
-    return cleaned if stripped else ""
+    has_reaction_marker = bool(_REACTION_TOKEN_ONLY_RE.search(raw))
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    while lines:
+        tail = lines[-1]
+        tail_no_rx = _REACTION_TOKEN_ONLY_RE.sub(" ", tail).strip()
+        is_react_count = bool(
+            has_reaction_marker
+            and re.fullmatch(r"\d{1,3}", tail_no_rx)
+            and (len(tail_no_rx) <= 2 or len(lines) > 1)
+        )
+        if (
+            not tail_no_rx
+            or is_react_count
+            or (len(tail_no_rx) <= 20 and _UNICODE_REACTION_LINE_RE.match(tail_no_rx) and not re.search(r"[A-Za-zÀ-ỹ]", tail_no_rx))
+        ):
+            lines.pop()
+            continue
+        break
+    cleaned_lines = []
+    for line in lines:
+        no_rx = _REACTION_TOKEN_ONLY_RE.sub(" ", line)
+        compact = " ".join(no_rx.split()).strip()
+        if not compact:
+            continue
+        cleaned_lines.append(compact)
+    return "\n".join(cleaned_lines).strip()
 
 
 def _unmatched_image_message(
@@ -405,18 +477,7 @@ def _unmatched_image_message(
 
 
 def _normalize_message_text(text: str) -> str:
-    lines = [
-        line.strip()
-        for line in str(text or "").replace("\xa0", " ").splitlines()
-        if line.strip()
-    ]
-    if lines and lines[0].casefold() == "a":
-        lines.pop(0)
-    lines = [
-        re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "", line).strip()
-        for line in lines
-    ]
-    return " ".join(" ".join(lines).split()).casefold()
+    return strip_zalo_ui_noise(text, multiline=False).casefold()
 
 
 def _extract_sender_uid_token(msg: Dict[str, Any]) -> str:
@@ -844,6 +905,44 @@ def _attach_preceding_images(
     return paired_messages, unmatched_messages
 
 
+def _is_soft_sub_label_in_context(
+    boundary_msg: Dict[str, Any],
+    current_target: Optional[Dict[str, Any]],
+    upcoming_messages: List[Dict[str, Any]],
+) -> bool:
+    """Lưới an toàn cho nhóm ảnh-gửi-sau: tin ngắn không phải ranh giới cứng, cùng người gửi,
+    cách bài đăng <= 2 phút và nằm ngay trước bubble ảnh thì coi là nhãn phụ chứ không cắt ranh giới."""
+    if current_target is None:
+        return False
+    if boundary_msg.get("_is_duplicate_listing") or boundary_msg.get("_is_cutoff_skip"):
+        return False
+    raw_b = str(boundary_msg.get("raw_text") or "")
+    if (
+        is_out_of_stock_message(raw_b)
+        or is_master_lease_solicitation(raw_b)
+        or is_group_invite_message(raw_b)
+        or is_sales_push_notice(raw_b)
+        or is_onboarding_or_policy_notice(raw_b)
+    ):
+        return False
+    norm_b = _normalize_message_text(raw_b)
+    if len(norm_b) > 40:
+        return False
+    if not _is_sender_compatible(current_target, boundary_msg):
+        return False
+    if not _is_time_compatible(current_target, boundary_msg, direction="following", max_gap_minutes=2):
+        return False
+    for nxt in upcoming_messages:
+        if nxt.get("_is_sender_marker"):
+            if not _is_sender_compatible(current_target, nxt):
+                return False
+            continue
+        if nxt.get("_is_text_candidate") or nxt.get("_is_boundary_only") or nxt.get("_is_duplicate_listing"):
+            return False
+        return bool(nxt.get("images") or nxt.get("image_errors"))
+    return False
+
+
 def _attach_following_images(
     messages: List[Dict[str, Any]],
     group_name: str = "",
@@ -893,6 +992,8 @@ def _attach_following_images(
             duplicate_anchor_msg = source_message
             continue
         if source_message.get("_is_boundary_only"):
+            if _is_soft_sub_label_in_context(source_message, current_target, messages[msg_idx + 1:]):
+                continue
             skip_following_of_duplicate = False
             duplicate_anchor_msg = None
             _flush_leading_orphans()
@@ -1417,9 +1518,31 @@ def _pair_page_images_with_messages(
                                 and bool(_strip_reaction_tokens(b_raw))
                                 and len(_normalize_message_text(b_raw)) >= 12
                             )
+                            is_hard_boundary_flag = bool(b_rec.get("is_boundary_only"))
+                            if is_hard_boundary_flag and not b_rec.get("is_duplicate"):
+                                b_meta = {
+                                    "raw_text": b_raw,
+                                    "sender": b_rec.get("sender", ""),
+                                    "_sender_uid": b_rec.get("sender_uid", ""),
+                                    "_msg_time": b_rec.get("msg_time"),
+                                }
+                                is_non_hard_text = not (
+                                    is_out_of_stock_message(b_raw)
+                                    or is_master_lease_solicitation(b_raw)
+                                    or is_group_invite_message(b_raw)
+                                    or is_sales_push_notice(b_raw)
+                                    or is_onboarding_or_policy_notice(b_raw)
+                                )
+                                if (
+                                    is_non_hard_text
+                                    and len(_normalize_message_text(b_raw)) <= 40
+                                    and _is_sender_compatible(target_candidate, b_meta)
+                                    and _is_time_compatible(target_candidate, b_meta, direction="following", max_gap_minutes=2)
+                                ):
+                                    is_hard_boundary_flag = False
                             if (
                                 (r_idx < bubble_index and b_rec.get("is_text_candidate"))
-                                or b_rec.get("is_boundary_only")
+                                or is_hard_boundary_flag
                                 or (b_rec.get("is_sticker_separator") and (len(target_candidate.get("images", [])) > 0 or _is_group_in_set(group_name, STICKER_SEPARATOR_GROUPS)))
                                 or b_rec.get("is_duplicate")
                                 or has_real_text_gap

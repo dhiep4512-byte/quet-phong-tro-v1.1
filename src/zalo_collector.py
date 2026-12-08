@@ -58,8 +58,24 @@ from src.zalo_pairing import (
     _has_multiple_listing_addresses,
     _separate_ambiguous_listing_images,
     _pair_page_images_with_messages,
+    strip_zalo_ui_noise,
     MessageHandlerError,
 )
+
+
+def _log_scan_trace(message: str, reset: bool = False) -> None:
+    """Ghi nhật ký chẩn đoán từng bước cuộn và phân loại bubble ra logs/scan_trace.log."""
+    try:
+        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "scan_trace.log"
+        if reset and log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024:
+            log_path.write_text("", encoding="utf-8")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {message}\n")
+    except Exception:
+        pass
 
 from src.zalo_images import _save_message_images as _module_save_message_images
 from src.zalo_browser import (
@@ -123,8 +139,8 @@ class ZaloCollector:
 
     @staticmethod
     def _is_sub_album_label(text: str) -> bool:
-        """Nhận diện nhãn trục/phòng ngắn xen giữa bài đăng và chùm ảnh (ví dụ: 'Trục 01 - 3tr9', 'P202')."""
-        clean = " ".join(str(text or "").replace("\xa0", " ").split())
+        """Nhận diện nhãn trục/phòng ngắn xen giữa bài đăng và chùm ảnh (ví dụ: 'Trục 01 - 3tr9', 'P202', '22m2 - 5tr')."""
+        clean = strip_zalo_ui_noise(text, multiline=False)
         if not clean or len(clean) > 65:
             return False
         norm = clean.casefold()
@@ -132,12 +148,28 @@ class ZaloCollector:
             return False
         if re.fullmatch(r"\d{3,4}[a-z]?(?:\s*[-–:]\s*\d+(?:[.,]\d+)?\s*(?:tr|triệu|trieu|k))?", norm):
             return True
-        return bool(
-            re.match(
-                r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+|video|clip|ảnh|hình|em\s+gửi\s+ảnh|gửi\s+(?:thêm\s+)?(?:ảnh|hình)|chi\s+tiết\s+(?:ảnh|hình))\b",
-                norm,
+        if re.match(
+            r"^(?:trục|truc|p\.?\s*\d+|phòng\s*\d+|phong\s*\d+|căn\s*\d+|can\s*\d+|tầng\s*\d+|tang\s*\d+|mẫu\s*\d+|mau\s*\d+|video|clip|ảnh|hình|em\s+gửi\s+ảnh|gửi\s+(?:thêm\s+)?(?:ảnh|hình)|chi\s+tiết\s+(?:ảnh|hình))\b",
+            norm,
+        ):
+            return True
+        if len(norm) <= 40:
+            has_addr_or_code = bool(
+                re.search(
+                    r"\b(?:địa chỉ|dia chi|đ/c|đc|ngõ|ngo|ngách|ngach|phố|pho|đường|duong|quận|quan|huyện|huyen|phường|phuong|số\s*\d|hẻm|hem)\b"
+                    r"|\b(?:mã|ma)\s*[:\-]?\s*[a-z0-9]",
+                    norm,
+                )
             )
-        )
+            if not has_addr_or_code and re.search(
+                r"\b\d+(?:[.,]\d+)?\s*m2\b"
+                r"|\b\d+(?:[.,]\d+)?\s*(?:tr|triệu|trieu|k)\b"
+                r"|\b(?:loại|loai|hạng|hang|kiểu|kieu|dạng|dang)\s*\d+\b"
+                r"|\b(?:studio|1n1k|2n1k|gác xép|gac xep|duplex)\b",
+                norm,
+            ):
+                return True
+        return False
 
     @classmethod
     def _is_boundary_non_candidate(cls, text: str) -> bool:
@@ -272,6 +304,8 @@ class ZaloCollector:
                     const zdbInfos = (dbs || []).filter(d => d && d.name && d.name.startsWith('zdb_'));
                     const byTsUid = {};
                     const byMsgId = {};
+                    const byTs = {};
+                    const msgTimestamps = [];
                     const lastCursorKeys = {};
                     let newestTs = 0;
                     let oldestTs = 0;
@@ -343,6 +377,9 @@ class ZaloCollector:
                                                             byTsUid[rawTs + '_' + fromUid] = meta;
                                                             if (cliMsgId) byTsUid[cliMsgId + '_' + fromUid] = meta;
                                                         }
+                                                        byTs[String(rawTs)] = meta;
+                                                        if (cliMsgId) byTs[cliMsgId] = meta;
+                                                        msgTimestamps.push(rawTs);
                                                         if (msgId) byMsgId[msgId] = meta;
                                                         count++;
                                                         if (sinceMs > 0 && rawTs < sinceMs - 1800000 && count >= 30) {
@@ -362,7 +399,8 @@ class ZaloCollector:
                             try { db.close(); } catch (e) {}
                         }
                     }
-                    return { by_ts_uid: byTsUid, by_msg_id: byMsgId, last_cursor_keys: lastCursorKeys, newest_ts: newestTs, oldest_ts: oldestTs, count };
+                    msgTimestamps.sort((a, b) => a - b);
+                    return { by_ts_uid: byTsUid, by_msg_id: byMsgId, by_ts: byTs, msg_timestamps: msgTimestamps, last_cursor_keys: lastCursorKeys, newest_ts: newestTs, oldest_ts: oldestTs, count };
                 }""",
                 {"groupToken": group_id_token, "sinceMs": since_ms, "resumeKeys": resume_keys or {}},
             )
@@ -429,6 +467,7 @@ class ZaloCollector:
         collected_messages = []
         retry_keys = set()
         retry_groups = set()
+        _log_scan_trace(f"=== START scan_group_messages groups={target_groups} skip_existing={skip_existing} ===", reset=True)
         
         with sync_playwright() as p:
             browser = self._get_browser_context(p, headless=self.headless)
@@ -768,6 +807,10 @@ class ZaloCollector:
                         last_seen_b_time = None
                         prev_step_keys = set()
                         ordered_bubble_keys = []
+                        unmounted_seen_counts = {}
+                        min_processed_epoch_ms = None
+                        processed_epoch_ms_set = set()
+                        gap_retry_count = 0
                         # Thu thập cuốn chiếu từ đáy lên trên để tránh virtualized list gỡ tin đáy khỏi DOM
                         for _scroll_step in range(scroll_attempts + 1):
                             step_anchor_scroll = None
@@ -826,6 +869,14 @@ class ZaloCollector:
                                             if (!rawSkip[i]) keptSet.add(el);
                                         });
                                         const vh = window.innerHeight || 900;
+                                        const rootRect = (scrollRoot && scrollRoot !== document && typeof scrollRoot.getBoundingClientRect === 'function')
+                                            ? scrollRoot.getBoundingClientRect()
+                                            : { top: 0, bottom: vh, height: vh };
+                                        const rHeight = (rootRect && rootRect.height > 0) ? rootRect.height : vh;
+                                        const rTop = (rootRect && rootRect.height > 0) ? rootRect.top : 0;
+                                        const rBottom = (rootRect && rootRect.height > 0) ? rootRect.bottom : vh;
+                                        const bandTop = rTop - rHeight * 0.45;
+                                        const bandBottom = rBottom + rHeight * 0.25;
                                         return nodes.map((el, idx) => {
                                             // Pass 2: nếu có bất kỳ node cha nào đã được giữ lại trong keptSet -> skip node con
                                             let skip = rawSkip[idx];
@@ -857,6 +908,7 @@ class ZaloCollector:
                                             const elRect = el.getBoundingClientRect();
                                             const rectTop = elRect.top;
                                             const inViewport = !skip && elRect.height > 0 && elRect.bottom > 0 && elRect.top < vh;
+                                            const inScanBand = !skip && elRect.height > 0 && elRect.bottom >= bandTop && elRect.top <= bandBottom;
                                             let dateLabel = '';
                                             for (let i = dividers.length - 1; i >= 0; i--) {
                                                 if (dividers[i].top <= rectTop + 4) {
@@ -996,7 +1048,7 @@ class ZaloCollector:
                                                     }
                                                 }
                                             }
-                                            return { skip, uid, qid, frameId, scanUid, rectTop, inViewport, dateLabel, nextDateLabel, sender, senderUid, groupedWithPrev, domTime, isGroupTime, imgSrcs, albumTileCount: photoContainers.length, videoCount, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
+                                            return { skip, uid, qid, frameId, scanUid, rectTop, inViewport, inScanBand, dateLabel, nextDateLabel, sender, senderUid, groupedWithPrev, domTime, isGroupTime, imgSrcs, albumTileCount: photoContainers.length, videoCount, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
                                         });
                                     }""",
                                     message_selector,
@@ -1028,6 +1080,11 @@ class ZaloCollector:
                             step_seen_keys = set()
                             step_order_keys_rev = []
                             new_unseen_in_step = 0
+                            deferred_viewer_tasks = []
+                            top_anchor_info = None
+                            skipped_out_of_band = 0
+                            skipped_already_seen = 0
+                            step_gap_detected = False
 
                             if use_dom_snapshot:
                                 iter_items = [
@@ -1058,6 +1115,9 @@ class ZaloCollector:
                             for orig_idx, snap, bubble in iter_items:
                                 if snap.get("skip"):
                                     continue
+                                if use_dom_snapshot and not snap.get("inScanBand", snap.get("inViewport", True)):
+                                    skipped_out_of_band += 1
+                                    continue
                                 if group_since_time is None and total_seen_bubbles >= bubble_context_limit:
                                     break
                                 current_bubble_key = None
@@ -1071,6 +1131,7 @@ class ZaloCollector:
                                     if group_id_token:
                                         by_msg = idb_meta.get("by_msg_id") or {}
                                         by_ts_uid = idb_meta.get("by_ts_uid") or {}
+                                        by_ts = idb_meta.get("by_ts") or {}
                                         qid_str = str(snap.get("qid") or "")
                                         msg_id_tok = qid_str.split("@", 1)[0].strip() if "@" in qid_str else ""
                                         if msg_id_tok and msg_id_tok in by_msg:
@@ -1083,7 +1144,20 @@ class ZaloCollector:
                                                     if _k in by_ts_uid:
                                                         idb_record = by_ts_uid[_k]
                                                         break
-                                        if idb_record is None and not idb_refreshed_this_step and idb_refresh_count < 6 and (msg_id_tok or str(snap.get("uid") or "").startswith("bb_msg_id_")):
+                                        if idb_record is None:
+                                            for _tok in (snap.get("uid"), snap.get("qid"), snap.get("frameId")):
+                                                _m_ts13 = re.search(r"(?:bb_msg_id_|message-frame_|^|_)(\d{13})(?:\D|$)", str(_tok or ""))
+                                                if _m_ts13 and _m_ts13.group(1) in by_ts:
+                                                    idb_record = by_ts[_m_ts13.group(1)]
+                                                    break
+                                        can_refresh_idb = bool(idb_meta.get("last_cursor_keys")) or idb_meta.get("count", 0) > 0
+                                        if (
+                                            idb_record is None
+                                            and can_refresh_idb
+                                            and not idb_refreshed_this_step
+                                            and idb_refresh_count < 6
+                                            and (msg_id_tok or str(snap.get("uid") or "").startswith("bb_msg_id_"))
+                                        ):
                                             idb_refreshed_this_step = True
                                             idb_refresh_count += 1
                                             since_ms = int(since_cutoff.timestamp() * 1000) if since_cutoff is not None else None
@@ -1096,10 +1170,15 @@ class ZaloCollector:
                                             if fresh_idb:
                                                 idb_meta.setdefault("by_msg_id", {}).update(fresh_idb.get("by_msg_id") or {})
                                                 idb_meta.setdefault("by_ts_uid", {}).update(fresh_idb.get("by_ts_uid") or {})
+                                                idb_meta.setdefault("by_ts", {}).update(fresh_idb.get("by_ts") or {})
+                                                if fresh_idb.get("msg_timestamps"):
+                                                    merged_ts = sorted(set(idb_meta.get("msg_timestamps") or []) | set(fresh_idb["msg_timestamps"]))
+                                                    idb_meta["msg_timestamps"] = merged_ts
                                                 if fresh_idb.get("last_cursor_keys"):
                                                     idb_meta["last_cursor_keys"] = fresh_idb["last_cursor_keys"]
                                                 by_msg = idb_meta["by_msg_id"]
                                                 by_ts_uid = idb_meta["by_ts_uid"]
+                                                by_ts = idb_meta["by_ts"]
                                                 if msg_id_tok and msg_id_tok in by_msg:
                                                     idb_record = by_msg[msg_id_tok]
                                                 elif _k := next(
@@ -1111,6 +1190,15 @@ class ZaloCollector:
                                                     "",
                                                 ):
                                                     idb_record = by_ts_uid.get(_k)
+                                                elif _ts13 := next(
+                                                    (
+                                                        m.group(1)
+                                                        for _t in (snap.get("uid"), snap.get("qid"), snap.get("frameId"))
+                                                        if (m := re.search(r"(?:bb_msg_id_|message-frame_|^|_)(\d{13})(?:\D|$)", str(_t or "")))
+                                                    ),
+                                                    "",
+                                                ):
+                                                    idb_record = by_ts.get(_ts13)
 
                                     parsed_label_dt = (
                                         self._parse_date_label(snap.get("dateLabel", ""), now_vn)
@@ -1324,7 +1412,53 @@ class ZaloCollector:
                                             older_timed_streak = 0
 
                                     if bubble_key in seen_bubble_keys:
+                                        skipped_already_seen += 1
                                         continue
+
+                                    idb_origin_type = str((idb_record or {}).get("originMsgType") or "").casefold()
+                                    is_media_from_idb = idb_origin_type in ("chat.photo", "chat.video", "chat.gif")
+                                    is_sticker_from_idb = idb_origin_type == "chat.sticker"
+                                    is_unmounted_shell = (
+                                        use_dom_snapshot
+                                        and str(snap.get("uid") or "").startswith("bb_msg_id_")
+                                        and not snap.get("qid")
+                                        and not pre_text.strip()
+                                        and not snap.get("hasMedia")
+                                        and int(snap.get("albumTileCount") or 0) == 0
+                                        and not snap.get("hasSticker")
+                                        and not is_media_from_idb
+                                        and not is_sticker_from_idb
+                                    )
+                                    if is_unmounted_shell and unmounted_seen_counts.get(bubble_key, 0) < 2:
+                                        unmounted_seen_counts[bubble_key] = unmounted_seen_counts.get(bubble_key, 0) + 1
+                                        skipped_out_of_band += 1
+                                        _log_scan_trace(f"  [defer_unmounted] group='{group_name}' key={bubble_key} attempt={unmounted_seen_counts[bubble_key]}")
+                                        continue
+
+                                    if use_dom_snapshot:
+                                        top_anchor_info = {
+                                            "uid": str(snap.get("uid") or ""),
+                                            "qid": str(snap.get("qid") or ""),
+                                            "scanUid": str(snap.get("scanUid") or ""),
+                                        }
+
+                                    if epoch_b_time is not None:
+                                        cur_ms = int(epoch_b_time.timestamp() * 1000)
+                                        processed_epoch_ms_set.add(cur_ms)
+                                        if min_processed_epoch_ms is not None and cur_ms < min_processed_epoch_ms - 180000:
+                                            idb_ts_list = idb_meta.get("msg_timestamps") or []
+                                            missed_ts = [
+                                                t for t in idb_ts_list
+                                                if cur_ms < t < min_processed_epoch_ms and t not in processed_epoch_ms_set
+                                            ]
+                                            if missed_ts:
+                                                _log_scan_trace(
+                                                    f"  [TIME_GAP] group='{group_name}' cur_ms={cur_ms} min_ms={min_processed_epoch_ms} missed_in_idb={len(missed_ts)}"
+                                                )
+                                                step_gap_detected = True
+                                        if min_processed_epoch_ms is None or cur_ms < min_processed_epoch_ms:
+                                            min_processed_epoch_ms = cur_ms
+
                                     seen_bubble_keys.add(bubble_key)
                                     total_seen_bubbles += 1
                                     new_unseen_in_step += 1
@@ -1336,9 +1470,6 @@ class ZaloCollector:
                                             max(total_seen_bubbles, len(curr_bubbles)),
                                         )
 
-                                    idb_origin_type = str((idb_record or {}).get("originMsgType") or "").casefold()
-                                    is_media_from_idb = idb_origin_type in ("chat.photo", "chat.video", "chat.gif")
-                                    is_sticker_from_idb = idb_origin_type == "chat.sticker"
                                     need_expand_check = (not use_dom_snapshot) or bool(snap.get("hasExpandBtn"))
                                     need_media_scan = (not use_dom_snapshot) or bool(snap.get("hasMedia")) or (is_media_from_idb and not is_sticker_from_idb)
 
@@ -1375,7 +1506,6 @@ class ZaloCollector:
                                         continue
 
                                     has_expanded = False
-                                    bubble_saved_scroll = None
                                     skip_scroll_into_view = bool(
                                         use_dom_snapshot
                                         and snap.get("inViewport")
@@ -1383,14 +1513,6 @@ class ZaloCollector:
                                         and not need_expand_check
                                     )
                                     if (need_expand_check or need_media_scan) and not skip_scroll_into_view:
-                                        try:
-                                            _bs = page.evaluate(
-                                                f"() => {{ {_FIND_SCROLL_CONTAINER_JS}; const el = _findChatScrollEl(); return el ? {{ st: el.scrollTop, sh: el.scrollHeight }} : null; }}"
-                                            )
-                                            if isinstance(_bs, dict):
-                                                bubble_saved_scroll = _bs
-                                        except Exception:
-                                            bubble_saved_scroll = None
                                         try:
                                             active_bubble.scroll_into_view_if_needed(timeout=1500)
                                         except Exception:
@@ -1626,170 +1748,28 @@ class ZaloCollector:
                                                 else max_room_imgs
                                             )
                                             if has_plus_overlay and (len(images) + video_count) < expected_album_count:
-                                                media_imgs_loc = active_bubble.locator(".album__item img, .photo-item img, .picture-item img, .chat-image img, div.picture img, [data-component='photo'] img")
-                                                if media_imgs_loc.count() > 0:
-                                                    first_img = getattr(media_imgs_loc, "last", None) or media_imgs_loc.first
-                                                else:
-                                                    fallback_imgs_loc = active_bubble.locator("img")
-                                                    first_img = getattr(fallback_imgs_loc, "last", None) or fallback_imgs_loc.first
-                                                if first_img.count() > 0:
-                                                    viewer_saved_scroll = None
-                                                    try:
-                                                        _vs = page.evaluate(f"() => {{ {_FIND_SCROLL_CONTAINER_JS}; const el = _findChatScrollEl(); return el ? el.scrollTop : null; }}")
-                                                        if isinstance(_vs, (int, float)):
-                                                            viewer_saved_scroll = _vs
-                                                    except Exception:
-                                                        pass
-                                                    try:
-                                                        first_img.click(timeout=1000)
-                                                        page.wait_for_selector(".photo-viewer, [class*='image-viewer'], .image-show, .image-show__thumb", timeout=1800)
-                                                        self._wait_page_ms(page, 300)
-                                                        viewer_root = page.locator(".photo-viewer, [class*='image-viewer'], .image-show").first
-                                                        if viewer_root.count() == 0:
-                                                            viewer_root = page.locator(".image-show__thumb").first
-                                                        if viewer_root.count() > 0:
-                                                            existing_paths = {img.get("path") for img in images if img.get("path")}
-                                                            # Duyệt từng slide bằng ArrowRight, chỉ lấy ảnh chính đang hiển thị (tránh hút thanh thumb của cả nhóm)
-                                                            seen_main_srcs = set()
-                                                            unchanged_steps = 0
-                                                            last_main_src = None
-                                                            slide_limit = min(max_room_imgs, plus_count + 1) if plus_count > 0 else max_room_imgs
-                                                            traversed_items = 0
-                                                            for _slide_idx in range(slide_limit):
-                                                                if (len(images) + video_count) >= expected_album_count or traversed_items >= slide_limit:
-                                                                    break
-                                                                cur_main_src = ""
-                                                                thumb_urls = set()
-                                                                slide_has_video = False
-                                                                poll_deadline = time.time() + (0.9 if _slide_idx > 0 else 0.3)
-                                                                while True:
-                                                                    try:
-                                                                        vr_info = viewer_root.evaluate("""(vr) => {
-                                                                            const imgs = Array.from(vr.querySelectorAll('img'));
-                                                                            let best = '';
-                                                                            let bestArea = 0;
-                                                                            const thumbs = [];
-                                                                            for (const im of imgs) {
-                                                                                const s = (im.currentSrc || im.getAttribute('src') || '').trim();
-                                                                                if (!s || s.startsWith('data:image/svg') || s.includes('R0lGODlhAQAB')) continue;
-                                                                                if (im.closest('[class*="thumb"]')) {
-                                                                                    thumbs.push(s);
-                                                                                    continue;
-                                                                                }
-                                                                                const w = im.naturalWidth || im.clientWidth || 0;
-                                                                                const h = im.naturalHeight || im.clientHeight || 0;
-                                                                                if (w * h > bestArea) {
-                                                                                    bestArea = w * h;
-                                                                                    best = s;
-                                                                                }
-                                                                            }
-                                                                            const hasVideo = !!vr.querySelector('video');
-                                                                            return { mainSrc: best, thumbUrls: thumbs, hasVideo };
-                                                                        }""")
-                                                                        if isinstance(vr_info, dict):
-                                                                            cur_main_src = vr_info.get("mainSrc") or ""
-                                                                            thumb_urls = set(vr_info.get("thumbUrls") or [])
-                                                                            slide_has_video = bool(vr_info.get("hasVideo"))
-                                                                        elif isinstance(vr_info, str):
-                                                                            cur_main_src = vr_info
-                                                                    except Exception:
-                                                                        cur_main_src = ""
-                                                                    if _slide_idx == 0 or (cur_main_src and cur_main_src != last_main_src) or slide_has_video or time.time() >= poll_deadline:
-                                                                        break
-                                                                    self._wait_page_ms(page, 100)
-
-                                                                if slide_has_video and not cur_main_src:
-                                                                    traversed_items += 1
-                                                                    try:
-                                                                        page.keyboard.press("ArrowRight")
-                                                                        self._wait_page_ms(page, 220)
-                                                                    except Exception:
-                                                                        break
-                                                                    continue
-
-                                                                if cur_main_src:
-                                                                    if cur_main_src == last_main_src:
-                                                                        unchanged_steps += 1
-                                                                        if unchanged_steps >= 2:
-                                                                            break
-                                                                    else:
-                                                                        if cur_main_src in seen_main_srcs and _slide_idx > 0:
-                                                                            break
-                                                                        seen_main_srcs.add(cur_main_src)
-                                                                        unchanged_steps = 0
-                                                                        last_main_src = cur_main_src
-                                                                s_imgs, s_errs = self._save_message_images(
-                                                                    page.request,
-                                                                    viewer_root,
-                                                                    group_name,
-                                                                    text,
-                                                                    exclude_urls=thumb_urls if thumb_urls else None,
-                                                                )
-                                                                if s_errs:
-                                                                    image_errors.extend(s_errs)
-                                                                if cur_main_src and len(s_imgs) > 1:
-                                                                    matched = [
-                                                                        vi for vi in s_imgs
-                                                                        if (vi.get("url") == cur_main_src or vi.get("source_url") == cur_main_src)
-                                                                    ]
-                                                                    if matched:
-                                                                        s_imgs = matched[:1]
-                                                                crossed_to_other_room = False
-                                                                for vi in s_imgs:
-                                                                    v_path = vi.get("path")
-                                                                    v_hash = _image_content_hash(vi) or (Path(v_path).stem if v_path else None)
-                                                                    if v_path and v_path not in existing_paths:
-                                                                        if v_hash and v_hash in viewer_seen_img_hashes:
-                                                                            crossed_to_other_room = True
-                                                                            break
-                                                                        images.append(vi)
-                                                                        existing_paths.add(v_path)
-                                                                if crossed_to_other_room:
-                                                                    break
-                                                                traversed_items += 1
-                                                                if (len(images) + video_count) >= expected_album_count or traversed_items >= slide_limit:
-                                                                    break
-                                                                try:
-                                                                    page.keyboard.press("ArrowRight")
-                                                                    self._wait_page_ms(page, 220)
-                                                                except Exception:
-                                                                    break
-                                                    finally:
-                                                        try:
-                                                            page.keyboard.press("Escape")
-                                                            self._wait_page_ms(page, 150)
-                                                            close_btn = page.locator("[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, .image-show__close, .image-show [class*='close'], [data-translate-title='STR_CLOSE'], [title='Đóng']").first
-                                                            if close_btn.count() > 0 and close_btn.is_visible():
-                                                                close_btn.click(timeout=500)
-                                                            if viewer_saved_scroll is not None:
-                                                                page.evaluate(
-                                                                    f"(st) => {{ {_FIND_SCROLL_CONTAINER_JS}; const el = _findChatScrollEl(); if (el) el.scrollTop = st; }}",
-                                                                    viewer_saved_scroll,
-                                                                )
-                                                        except Exception:
-                                                            pass
+                                                deferred_viewer_tasks.append(
+                                                    {
+                                                        "bubble": active_bubble,
+                                                        "snap_uid": str(snap.get("uid") or ""),
+                                                        "snap_qid": str(snap.get("qid") or ""),
+                                                        "snap_frame": str(snap.get("frameId") or ""),
+                                                        "scan_uid": scan_uid,
+                                                        "bubble_key": bubble_key,
+                                                        "album_tile_count": int(snap.get("albumTileCount") or 0) if use_dom_snapshot else 0,
+                                                        "text": text,
+                                                        "plus_count": plus_count,
+                                                        "video_count": video_count,
+                                                        "expected_album_count": expected_album_count,
+                                                        "target_msg": None,
+                                                        "images": images,
+                                                        "image_errors": image_errors,
+                                                    }
+                                                )
                                         except Exception:
                                             pass
                                     else:
                                         images, image_errors = [], []
-                                    if bubble_saved_scroll is not None:
-                                        try:
-                                            page.evaluate(
-                                                f"""(saved) => {{
-                                                    {_FIND_SCROLL_CONTAINER_JS}
-                                                    const el = _findChatScrollEl();
-                                                    if (!el || !saved) return;
-                                                    const bottomGap = (saved.sh || 0) - (saved.st || 0);
-                                                    if (bottomGap >= 0 && el.scrollHeight >= bottomGap) {{
-                                                        el.scrollTop = el.scrollHeight - bottomGap;
-                                                    }} else {{
-                                                        el.scrollTop = saved.st || 0;
-                                                    }}
-                                                }}""",
-                                                bubble_saved_scroll,
-                                            )
-                                        except Exception:
-                                            pass
                                     album_tile_count = int(snap.get("albumTileCount") or 0) if use_dom_snapshot else 0
                                     if (images or image_errors) and not image_errors and (album_tile_count == 0 or len(images) >= album_tile_count):
                                         scanned_bubble_keys_with_media.add(bubble_key)
@@ -1848,7 +1828,11 @@ class ZaloCollector:
                                             "msg_time": b_time,
                                         }
                                     )
+                                    _b_snip = " ".join(text.splitlines())[:60]
+                                    _b_tstr = b_time.strftime("%H:%M:%S") if b_time else "no_time"
                                     if is_boundary or is_sticker_sep:
+                                        _cls_tag = "sticker" if is_sticker_sep else "boundary"
+                                        _log_scan_trace(f"  bubble key={bubble_key} type={_cls_tag} time={_b_tstr} imgs=0 text={_b_snip!r}")
                                         group_messages.append(
                                             {
                                                 "_is_boundary_only": is_boundary,
@@ -1864,6 +1848,7 @@ class ZaloCollector:
                                         continue
                                     if not is_text_candidate and not images and not image_errors:
                                         if _normalize_message_text(sender_name) not in {"", "thành viên nhóm", "zalo", "người dùng"}:
+                                            _log_scan_trace(f"  bubble key={bubble_key} type=sender_marker time={_b_tstr} imgs=0 text={_b_snip!r}")
                                             group_messages.append(
                                                 {
                                                     "_is_sender_marker": True,
@@ -1877,6 +1862,8 @@ class ZaloCollector:
                                             )
                                         continue
 
+                                    _cls_tag = "text_candidate" if is_text_candidate else "media"
+                                    _log_scan_trace(f"  bubble key={bubble_key} type={_cls_tag} time={_b_tstr} imgs={len(images)} text={_b_snip!r}")
                                     message = {
                                         "group_name": group_name,
                                         "sender": sender_name,
@@ -1891,12 +1878,217 @@ class ZaloCollector:
                                         "_bubble_key": bubble_key,
                                         "_scan_uid": scan_uid,
                                     }
+                                    if deferred_viewer_tasks and deferred_viewer_tasks[-1].get("bubble_key") == bubble_key:
+                                        deferred_viewer_tasks[-1]["target_msg"] = message
                                     group_messages.append(message)
                                 except Exception as b_err:
                                     if current_bubble_key:
                                         seen_bubble_keys.discard(current_bubble_key)
                                     _safe_print(f"[Zalo] Bỏ qua tạm bubble lỗi ở bước cuộn ({b_err})")
                                     continue
+
+                            # Xử lý các album +N sau khi đã đọc xong toàn bộ bubble trong màn hình hiện tại
+                            for vtask in deferred_viewer_tasks:
+                                try:
+                                    v_bubble = None
+                                    if use_dom_snapshot:
+                                        v_uid = vtask.get("snap_uid") or ""
+                                        v_qid = vtask.get("snap_qid") or ""
+                                        v_frm = vtask.get("snap_frame") or ""
+                                        v_suid = vtask.get("scan_uid") or ""
+                                        if v_uid.startswith(("bb_msg_id_", "msg_", "message-frame_")):
+                                            loc = page.locator(f"#{v_uid}").first
+                                            if loc.count() > 0:
+                                                v_bubble = loc
+                                        if v_bubble is None and v_qid:
+                                            loc = page.locator(f'[data-qid="{v_qid}"]').first
+                                            if loc.count() > 0:
+                                                v_bubble = loc
+                                        if v_bubble is None and v_frm:
+                                            loc = page.locator(f"#{v_frm}").first
+                                            if loc.count() > 0:
+                                                v_bubble = loc
+                                        if v_bubble is None and v_suid:
+                                            loc = page.locator(f'[data-zalo-scan-uid="{v_suid}"]').first
+                                            if loc.count() > 0:
+                                                v_bubble = loc
+                                    if v_bubble is None:
+                                        v_bubble = vtask.get("bubble")
+                                    if v_bubble is None:
+                                        continue
+                                    media_imgs_loc = v_bubble.locator(".album__item img, .photo-item img, .picture-item img, .chat-image img, div.picture img, [data-component='photo'] img")
+                                    if media_imgs_loc.count() > 0:
+                                        first_img = getattr(media_imgs_loc, "last", None) or media_imgs_loc.first
+                                    else:
+                                        fallback_imgs_loc = v_bubble.locator("img")
+                                        first_img = getattr(fallback_imgs_loc, "last", None) or fallback_imgs_loc.first
+                                    if first_img.count() == 0:
+                                        continue
+                                    v_images = vtask["images"]
+                                    v_errors = vtask["image_errors"]
+                                    v_text = vtask["text"]
+                                    v_plus = vtask["plus_count"]
+                                    v_video = vtask["video_count"]
+                                    v_expected = vtask["expected_album_count"]
+                                    try:
+                                        first_img.click(timeout=1000)
+                                        page.wait_for_selector(".photo-viewer, [class*='image-viewer'], .image-show, .image-show__thumb", timeout=1800)
+                                        self._wait_page_ms(page, 300)
+                                        viewer_root = page.locator(".photo-viewer, [class*='image-viewer'], .image-show").first
+                                        if viewer_root.count() == 0:
+                                            viewer_root = page.locator(".image-show__thumb").first
+                                        if viewer_root.count() > 0:
+                                            existing_paths = {img.get("path") for img in v_images if img.get("path")}
+                                            seen_main_srcs = set()
+                                            unchanged_steps = 0
+                                            last_main_src = None
+                                            slide_limit = min(max_room_imgs, v_plus + 1) if v_plus > 0 else max_room_imgs
+                                            traversed_items = 0
+                                            for _slide_idx in range(slide_limit):
+                                                if (len(v_images) + v_video) >= v_expected or traversed_items >= slide_limit:
+                                                    break
+                                                cur_main_src = ""
+                                                thumb_urls = set()
+                                                slide_has_video = False
+                                                poll_deadline = time.time() + (0.9 if _slide_idx > 0 else 0.3)
+                                                while True:
+                                                    try:
+                                                        vr_info = viewer_root.evaluate("""(vr) => {
+                                                            const imgs = Array.from(vr.querySelectorAll('img'));
+                                                            let best = '';
+                                                            let bestArea = 0;
+                                                            const thumbs = [];
+                                                            for (const im of imgs) {
+                                                                const s = (im.currentSrc || im.getAttribute('src') || '').trim();
+                                                                if (!s || s.startsWith('data:image/svg') || s.includes('R0lGODlhAQAB')) continue;
+                                                                if (im.closest('[class*="thumb"]')) {
+                                                                    thumbs.push(s);
+                                                                    continue;
+                                                                }
+                                                                const w = im.naturalWidth || im.clientWidth || 0;
+                                                                const h = im.naturalHeight || im.clientHeight || 0;
+                                                                if (w * h > bestArea) {
+                                                                    bestArea = w * h;
+                                                                    best = s;
+                                                                }
+                                                            }
+                                                            const hasVideo = !!vr.querySelector('video');
+                                                            return { mainSrc: best, thumbUrls: thumbs, hasVideo };
+                                                        }""")
+                                                        if isinstance(vr_info, dict):
+                                                            cur_main_src = vr_info.get("mainSrc") or ""
+                                                            thumb_urls = set(vr_info.get("thumbUrls") or [])
+                                                            slide_has_video = bool(vr_info.get("hasVideo"))
+                                                        elif isinstance(vr_info, str):
+                                                            cur_main_src = vr_info
+                                                    except Exception:
+                                                        cur_main_src = ""
+                                                    if _slide_idx == 0 or (cur_main_src and cur_main_src != last_main_src) or slide_has_video or time.time() >= poll_deadline:
+                                                        break
+                                                    self._wait_page_ms(page, 100)
+
+                                                if slide_has_video and not cur_main_src:
+                                                    traversed_items += 1
+                                                    try:
+                                                        page.keyboard.press("ArrowRight")
+                                                        self._wait_page_ms(page, 220)
+                                                    except Exception:
+                                                        break
+                                                    continue
+
+                                                if cur_main_src:
+                                                    if cur_main_src == last_main_src:
+                                                        unchanged_steps += 1
+                                                        if unchanged_steps >= 2:
+                                                            break
+                                                    else:
+                                                        if cur_main_src in seen_main_srcs and _slide_idx > 0:
+                                                            break
+                                                        seen_main_srcs.add(cur_main_src)
+                                                        unchanged_steps = 0
+                                                        last_main_src = cur_main_src
+                                                s_imgs, s_errs = self._save_message_images(
+                                                    page.request,
+                                                    viewer_root,
+                                                    group_name,
+                                                    v_text,
+                                                    exclude_urls=thumb_urls if thumb_urls else None,
+                                                )
+                                                if s_errs:
+                                                    v_errors.extend(s_errs)
+                                                if cur_main_src and len(s_imgs) > 1:
+                                                    matched = [
+                                                        vi for vi in s_imgs
+                                                        if (vi.get("url") == cur_main_src or vi.get("source_url") == cur_main_src)
+                                                    ]
+                                                    if matched:
+                                                        s_imgs = matched[:1]
+                                                crossed_to_other_room = False
+                                                for vi in s_imgs:
+                                                    v_path = vi.get("path")
+                                                    v_hash = _image_content_hash(vi) or (Path(v_path).stem if v_path else None)
+                                                    if v_path and v_path not in existing_paths:
+                                                        if v_hash and v_hash in viewer_seen_img_hashes:
+                                                            crossed_to_other_room = True
+                                                            break
+                                                        v_images.append(vi)
+                                                        existing_paths.add(v_path)
+                                                        if v_hash:
+                                                            viewer_seen_img_hashes.add(v_hash)
+                                                if crossed_to_other_room:
+                                                    break
+                                                traversed_items += 1
+                                                if (len(v_images) + v_video) >= v_expected or traversed_items >= slide_limit:
+                                                    break
+                                                try:
+                                                    page.keyboard.press("ArrowRight")
+                                                    self._wait_page_ms(page, 220)
+                                                except Exception:
+                                                    break
+                                    finally:
+                                        try:
+                                            page.keyboard.press("Escape")
+                                            self._wait_page_ms(page, 150)
+                                            close_btn = page.locator("[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, .image-show__close, .image-show [class*='close'], [data-translate-title='STR_CLOSE'], [title='Đóng']").first
+                                            if close_btn.count() > 0 and close_btn.is_visible():
+                                                close_btn.click(timeout=500)
+                                            if top_anchor_info:
+                                                page.evaluate(
+                                                    """(anc) => {
+                                                        if (!anc) return;
+                                                        let el = null;
+                                                        if (anc.uid && (anc.uid.startsWith('bb_msg_id_') || anc.uid.startsWith('msg_') || anc.uid.startsWith('message-frame_'))) {
+                                                            el = document.getElementById(anc.uid);
+                                                        }
+                                                        if (!el && anc.qid) el = document.querySelector(`[data-qid="${anc.qid}"]`);
+                                                        if (!el && anc.scanUid) el = document.querySelector(`[data-zalo-scan-uid="${anc.scanUid}"]`);
+                                                        if (el && typeof el.scrollIntoView === 'function') {
+                                                            try { el.scrollIntoView({ behavior: 'instant', block: 'start' }); } catch (e) {}
+                                                        }
+                                                    }""",
+                                                    top_anchor_info,
+                                                )
+                                        except Exception:
+                                            pass
+                                    v_bkey = vtask["bubble_key"]
+                                    v_tile_cnt = vtask["album_tile_count"]
+                                    if (v_images or v_errors) and not v_errors and (v_tile_cnt == 0 or len(v_images) >= v_tile_cnt):
+                                        scanned_bubble_keys_with_media.add(v_bkey)
+                                        incomplete_media_keys.discard(v_bkey)
+                                        if vtask.get("scan_uid"):
+                                            scanned_bubble_keys_with_media.add(vtask["scan_uid"])
+                                except Exception:
+                                    pass
+
+                            _log_scan_trace(
+                                f"step={_scroll_step} group='{group_name}' "
+                                f"st={step_anchor_scroll.get('scrollTop') if isinstance(step_anchor_scroll, dict) else '?'} "
+                                f"sh={step_anchor_scroll.get('scrollHeight') if isinstance(step_anchor_scroll, dict) else '?'} "
+                                f"ch={step_anchor_scroll.get('clientHeight') if isinstance(step_anchor_scroll, dict) else '?'} "
+                                f"snap={len(dom_snapshot)} new={new_unseen_in_step} "
+                                f"skipped_seen={skipped_already_seen} out_band={skipped_out_of_band} "
+                                f"viewer_tasks={len(deferred_viewer_tasks)} gap={step_gap_detected}"
+                            )
 
                             if step_order_keys_rev:
                                 step_order_keys = list(reversed(step_order_keys_rev))
@@ -1938,84 +2130,64 @@ class ZaloCollector:
                             if group_since_time is None and total_seen_bubbles >= bubble_context_limit:
                                 break
 
-                            # Cuộn lên dựa theo khoảng cách từ đáy (bottomOffset) để không bị nhảy cóc khi scrollHeight tăng
+                            # Cuộn lên neo theo phần tử trên cùng đã xử lý (anchor) để không nhảy cóc khi virtual list đổi scrollHeight
                             scroll_res = None
                             try:
-                                anchor_bottom_offset = None
-                                if isinstance(step_anchor_scroll, dict):
-                                    sh = step_anchor_scroll.get("scrollHeight", 0)
-                                    st = step_anchor_scroll.get("scrollTop", 0)
-                                    if sh >= st:
-                                        anchor_bottom_offset = sh - st
-                                scroll_res = page.evaluate(
-                                    f"""/* anchorTop */ (bottomOffset) => {{
-                                        {_FIND_SCROLL_CONTAINER_JS}
-                                        const el = _findChatScrollEl();
-                                        if (!el) return null;
-                                        const baseTop = (typeof bottomOffset === 'number' && bottomOffset >= 0 && el.scrollHeight >= bottomOffset)
-                                            ? (el.scrollHeight - bottomOffset)
-                                            : el.scrollTop;
-                                        const step = Math.max(320, Math.floor((el.clientHeight || 800) * 0.45));
-                                        const targetTop = Math.max(0, baseTop - step);
-                                        el.scrollTop = targetTop;
-                                        return {{ before: baseTop, after: el.scrollTop, step }};
-                                    }}""",
-                                    anchor_bottom_offset,
-                                )
+                                if step_gap_detected and gap_retry_count < 2:
+                                    gap_retry_count += 1
+                                    scroll_res = page.evaluate(
+                                        f"""/* anchorTop */ () => {{
+                                            {_FIND_SCROLL_CONTAINER_JS}
+                                            const el = _findChatScrollEl();
+                                            if (!el) return null;
+                                            const before = el.scrollTop;
+                                            const halfBack = Math.max(240, Math.floor((el.clientHeight || 800) * 0.45));
+                                            el.scrollTop = Math.min(el.scrollHeight, before + halfBack);
+                                            return {{ before, after: el.scrollTop, step: -halfBack }};
+                                        }}"""
+                                    )
+                                else:
+                                    scroll_res = page.evaluate(
+                                        f"""/* anchorTop */ (anc) => {{
+                                            {_FIND_SCROLL_CONTAINER_JS}
+                                            const el = _findChatScrollEl();
+                                            if (!el) return null;
+                                            const before = el.scrollTop;
+                                            const ch = el.clientHeight || 800;
+                                            const fallbackStep = Math.max(320, Math.floor(ch * 0.45));
+                                            let anchorEl = null;
+                                            if (anc) {{
+                                                if (anc.uid && (anc.uid.startsWith('bb_msg_id_') || anc.uid.startsWith('msg_') || anc.uid.startsWith('message-frame_'))) {{
+                                                    anchorEl = document.getElementById(anc.uid);
+                                                }}
+                                                if (!anchorEl && anc.qid) anchorEl = document.querySelector(`[data-qid="${{anc.qid}}"]`);
+                                                if (!anchorEl && anc.scanUid) anchorEl = document.querySelector(`[data-zalo-scan-uid="${{anc.scanUid}}"]`);
+                                            }}
+                                            if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {{
+                                                const aRect = anchorEl.getBoundingClientRect();
+                                                const cRect = el.getBoundingClientRect();
+                                                const aHeight = aRect.height || 0;
+                                                if (aHeight > 0 && aHeight < ch * 0.75) {{
+                                                    const relBottom = aRect.bottom - cRect.top;
+                                                    const targetRelBottom = ch * 0.85;
+                                                    const delta = relBottom - targetRelBottom;
+                                                    if (delta < -40) {{
+                                                        el.scrollTop = Math.max(0, before + delta);
+                                                        return {{ before, after: el.scrollTop, step: Math.round(-delta), anchored: true }};
+                                                    }}
+                                                }}
+                                            }}
+                                            const targetTop = Math.max(0, before - fallbackStep);
+                                            el.scrollTop = targetTop;
+                                            return {{ before, after: el.scrollTop, step: fallbackStep, anchored: false }};
+                                        }}""",
+                                        top_anchor_info,
+                                    )
                                 if isinstance(scroll_res, dict) and scroll_res.get("after") == scroll_res.get("before"):
                                     page.mouse.wheel(0, -350)
                             except Exception:
                                 pass
                             self._wait_page_ms(page, 350)
-                            # Kiểm tra bất biến gối đầu: nếu cuộn quá xa không còn key trùng với step vừa quét -> lùi lại từng nửa bước (tối đa 2 lần)
-                            if step_seen_keys:
-                                try:
-                                    for _back_try in range(2):
-                                        overlap_check = page.evaluate(
-                                            r"""(args) => {
-                                                const nodes = Array.from(document.querySelectorAll(args.sel));
-                                                const prevSet = new Set(args.keys);
-                                                let overlap = false;
-                                                let realCount = 0;
-                                                for (const el of nodes) {
-                                                    if (el.classList && el.classList.contains('message-view')) {
-                                                        if (el.querySelector('.chat-item, div[id^="msg_"], div[id^="bb_msg_id_"], .chat-message')) continue;
-                                                    }
-                                                    realCount++;
-                                                    const suid = el.getAttribute('data-zalo-scan-uid') || '';
-                                                    const qEl = el.querySelector('[data-qid]');
-                                                    const qid = el.getAttribute('data-qid') || (qEl ? qEl.getAttribute('data-qid') : '') || '';
-                                                    const fEl = el.querySelector('[id^="message-frame_"]');
-                                                    const fid = fEl ? (fEl.id || '') : '';
-                                                    const rawDid = el.getAttribute('data-id') || '';
-                                                    const validDid = (rawDid && !rawDid.startsWith('div_')) ? rawDid : '';
-                                                    for (const cand of [el.id, validDid, qid, fid, suid]) {
-                                                        if (cand && prevSet.has('id:' + cand)) {
-                                                            overlap = true;
-                                                            break;
-                                                        }
-                                                    }
-                                                    if (overlap) break;
-                                                }
-                                                return { count: realCount, overlap };
-                                            }""",
-                                            {"sel": message_selector, "keys": list(step_seen_keys)},
-                                        )
-                                        if not isinstance(overlap_check, dict) or overlap_check.get("count", 0) == 0 or overlap_check.get("overlap"):
-                                            break
-                                        page.evaluate(
-                                            f"""() => {{
-                                                {_FIND_SCROLL_CONTAINER_JS}
-                                                const el = _findChatScrollEl();
-                                                if (el) {{
-                                                    const halfStep = Math.max(160, Math.floor((el.clientHeight || 800) * 0.22));
-                                                    el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + halfStep);
-                                                }}
-                                            }}"""
-                                        )
-                                        self._wait_page_ms(page, 220)
-                                except Exception:
-                                    pass
                             prev_step_keys = step_seen_keys
                             last_scroll_moved = (
                                 isinstance(scroll_res, dict)
