@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import src.database as _db_mod
+import src.zalo_collector as _zc_mod
+import src.zalo_pairing as _zp_mod
 from src.zalo_collector import (
     ZaloCollector,
     _is_chat_page_transcript,
@@ -17,18 +19,24 @@ from src.zalo_collector import (
 
 _TEST_TMP_DIR = None
 _ORIG_DB_PATH = _db_mod.DB_PATH
+_ORIG_PAIRING_LOG_DIR = _zp_mod.LOG_DIR
+_ORIG_COLLECTOR_LOG_DIR = _zc_mod.LOG_DIR
 
 
 def setUpModule():
     global _TEST_TMP_DIR
     _TEST_TMP_DIR = tempfile.TemporaryDirectory()
     _db_mod.DB_PATH = Path(_TEST_TMP_DIR.name) / "test_collector_retry.db"
+    _zp_mod.LOG_DIR = Path(_TEST_TMP_DIR.name) / "logs"
+    _zc_mod.LOG_DIR = Path(_TEST_TMP_DIR.name) / "logs"
     _db_mod.init_db()
 
 
 def tearDownModule():
     global _TEST_TMP_DIR
     _db_mod.DB_PATH = _ORIG_DB_PATH
+    _zp_mod.LOG_DIR = _ORIG_PAIRING_LOG_DIR
+    _zc_mod.LOG_DIR = _ORIG_COLLECTOR_LOG_DIR
     if _TEST_TMP_DIR is not None:
         _TEST_TMP_DIR.cleanup()
         _TEST_TMP_DIR = None
@@ -211,9 +219,8 @@ class CollectorRetryTests(unittest.TestCase):
         search_result.click.assert_called_once_with(timeout=2000)
 
     def test_image_mismatch_logs(self):
-        # Clean existing log
-        from pathlib import Path
-        log_path = Path(__file__).resolve().parent.parent / 'logs' / 'image_issues.log'
+        # Clean existing log inside isolated test LOG_DIR
+        log_path = _zp_mod.LOG_DIR / 'image_issues.log'
         if log_path.exists():
             log_path.unlink()
         # Prepare dummy data
@@ -671,6 +678,38 @@ class CollectorRetryTests(unittest.TestCase):
 
         self.assertEqual(len(messages), 1)
         self.assertIn("Phòng trọ sát mốc", messages[0]["raw_text"])
+
+    def test_failed_retry_does_not_advance_scan_tracking(self):
+        _db_mod.clear_last_scan_time()
+        page = FakePage()
+        bubble = FakeBubble()
+        bubble.inner_text = lambda: "Phòng trọ test lỗi retry giá 4 triệu/tháng tại Cầu Giấy"
+        page.bubbles = [bubble]
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch.object(
+            ZaloCollector, "_save_message_images", return_value=([], [])
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            collector.scan_group_messages(
+                ["Nhóm Retry Fail"],
+                on_message=lambda msg: False,
+            )
+
+        self.assertIsNone(_db_mod.get_last_scan_time("Nhóm Retry Fail"))
 
 
 if __name__ == "__main__":

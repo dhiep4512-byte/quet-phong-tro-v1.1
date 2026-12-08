@@ -63,10 +63,13 @@ from src.zalo_pairing import (
 )
 
 
+LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
+
+
 def _log_scan_trace(message: str, reset: bool = False) -> None:
     """Ghi nhật ký chẩn đoán từng bước cuộn và phân loại bubble ra logs/scan_trace.log."""
     try:
-        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        log_dir = LOG_DIR
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "scan_trace.log"
         if reset and log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024:
@@ -2629,6 +2632,7 @@ class ZaloCollector:
                             collected_messages.append(message)
                             if on_unmatched_images:
                                 on_unmatched_images(message)
+                        group_had_failure = False
                         for message in messages_to_process:
                             message.pop("_bubble_index", None)
                             message.pop("_msg_time", None)
@@ -2654,13 +2658,17 @@ class ZaloCollector:
                                         f"[Zalo] Message processing failed: {e}"
                                     )
                                 is_candidate = message.get("_is_text_candidate", False)
-                                if _retry_only is None and is_candidate and (image_errors or should_retry):
-                                    retry_keys.add(message_key)
+                                if (is_candidate and (image_errors or should_retry)) or should_retry:
+                                    group_had_failure = True
+                                    if _retry_only is None and is_candidate:
+                                        retry_keys.add(message_key)
                                 
                         # Cập nhật thời gian quét cuối cùng cho nhóm hiện tại khi không có lỗi retry.
                         try:
-                            group_has_retry = (group_name in retry_groups) or any(
-                                k[0] == group_name for k in retry_keys
+                            group_has_retry = (
+                                group_had_failure
+                                or (group_name in retry_groups)
+                                or any(k[0] == group_name for k in retry_keys)
                             )
                             if not group_has_retry:
                                 parsed_times = [

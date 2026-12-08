@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Dict, Any, List
 from config import load_config
 from src.database import (
@@ -15,6 +16,8 @@ from src.local_processor import (
 )
 from src.google_sheets import GoogleSheetsSync
 from src.social_publisher import SocialPublisher
+
+LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
 
 def get_services():
     config = load_config()
@@ -41,9 +44,8 @@ def _log_skipped_message(reason: str, group_name: str, raw_text: str) -> None:
     try:
         if len((raw_text or "").strip()) < 40:
             return
-        from pathlib import Path
         from datetime import datetime
-        log_dir = Path(__file__).resolve().parent.parent / "logs"
+        log_dir = LOG_DIR
         log_dir.mkdir(parents=True, exist_ok=True)
         snippet = (raw_text or "").replace("\n", " ")[:120].replace('"', "'")
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

@@ -22,12 +22,16 @@ _TEST_TMP_DIR = None
 _ORIG_DB_PATH = _db_mod.DB_PATH
 _ORIG_LOG_FN = _zp_mod._log_image_issue
 _ORIG_TRACE_FN = _zc_mod._log_scan_trace
+_ORIG_PAIRING_LOG_DIR = _zp_mod.LOG_DIR
+_ORIG_COLLECTOR_LOG_DIR = _zc_mod.LOG_DIR
 
 
 def setUpModule():
     global _TEST_TMP_DIR
     _TEST_TMP_DIR = tempfile.TemporaryDirectory()
     _db_mod.DB_PATH = Path(_TEST_TMP_DIR.name) / "test_regression.db"
+    _zp_mod.LOG_DIR = Path(_TEST_TMP_DIR.name) / "logs"
+    _zc_mod.LOG_DIR = Path(_TEST_TMP_DIR.name) / "logs"
     _db_mod.init_db()
     _zp_mod._log_image_issue = lambda *args, **kwargs: None
     _zc_mod._log_scan_trace = lambda *args, **kwargs: None
@@ -38,6 +42,8 @@ def tearDownModule():
     _db_mod.DB_PATH = _ORIG_DB_PATH
     _zp_mod._log_image_issue = _ORIG_LOG_FN
     _zc_mod._log_scan_trace = _ORIG_TRACE_FN
+    _zp_mod.LOG_DIR = _ORIG_PAIRING_LOG_DIR
+    _zc_mod.LOG_DIR = _ORIG_COLLECTOR_LOG_DIR
     if _TEST_TMP_DIR is not None:
         _TEST_TMP_DIR.cleanup()
         _TEST_TMP_DIR = None
@@ -3398,6 +3404,51 @@ class BugfixRegressionTests(unittest.TestCase):
         room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
         self.assertEqual(len(room_msgs), 1)
         self.assertEqual([im["path"] for im in room_msgs[0]["images"]], ["mounted.jpg"])
+
+    def test_page_images_adjacent_photo_bubble_with_long_sender_name_not_rejected(self):
+        room_msg = {
+            "raw_text": "🌹12th 40%\nMã : NH422\n🏠 Địa chỉ : Số 7 Ngõ 376 Thuỵ Khuê - Tây Hồ\n💰 Giá 4tr8",
+            "sender": "Nguyễn Thị Minh Phương",
+            "images": [],
+            "image_errors": [],
+            "_is_text_candidate": True,
+            "_bubble_index": 0,
+        }
+        bubble_records = [
+            {
+                "bubble_index": 0,
+                "bubble_key": "id:bb_0",
+                "raw_text": room_msg["raw_text"],
+                "sender": "Nguyễn Thị Minh Phương",
+                "is_text_candidate": True,
+            },
+            {
+                "bubble_index": 1,
+                "bubble_key": "id:bb_1",
+                "raw_text": "a\nNguyễn Thị Minh Phương\n10:25",
+                "sender": "Nguyễn Thị Minh Phương",
+                "is_text_candidate": False,
+            },
+        ]
+        page_images = [
+            {
+                "url": "https://zalo.example/long_sender_photo.jpg",
+                "path": "long_sender_photo.jpg",
+                "source_text": "a\nNguyễn Thị Minh Phương\n10:25",
+                "source_bubble_key": "id:bb_1",
+                "source_bubble_index": 1,
+            }
+        ]
+
+        unmatched = _pair_page_images_with_messages(
+            "NEW HOMES 03 🏡",
+            page_images,
+            bubble_records,
+            [room_msg],
+        )
+
+        self.assertEqual(unmatched, [])
+        self.assertEqual([im["path"] for im in room_msg["images"]], ["long_sender_photo.jpg"])
 
 
 if __name__ == "__main__":

@@ -213,6 +213,8 @@ def is_ignorable_message(raw_text: str) -> bool:
     Handles group invites, out‑of‑stock notices, sales pushes, master‑lease solicitations,
     media‑badge only messages, and pure reaction/emoji bubbles (e.g. "00:45 /-heart 11 /-strong …").
     """
+    if not raw_text or not str(raw_text).strip():
+        return True
     if is_group_invite_message(raw_text):
         return True
     if is_out_of_stock_message(raw_text):
@@ -528,16 +530,21 @@ def _format_price(amount: Decimal) -> str:
 
 
 def _parse_number(value: str) -> Decimal:
-    value = value.strip().replace(" ", "")
+    value = value.strip().replace(" ", "").strip(".,")
+    if not value:
+        return Decimal("0")
     if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", value):
         return Decimal(re.sub(r"[.,]", "", value))
     if "," in value and "." in value:
         return Decimal(re.sub(r"[.,]", "", value))
-    return Decimal(value.replace(",", "."))
+    normalized = value.replace(",", ".")
+    if normalized.count(".") > 1 or not re.fullmatch(r"\d+(?:\.\d+)?", normalized):
+        return Decimal("0")
+    return Decimal(normalized)
 
 
 def _extract_price(raw_text: str) -> str:
-    # 1. Tìm giá trực tiếp ngay sau các từ khóa chỉ giá (ví dụ: giá duplex 6.200.000 đ, giá 3tr5, giá 4.5tr)
+    # 1. Tìm giá trực tiếp ngay sau các từ khóa chỉ giá (ví dụ: giá duplex 6.200.000 đ, giá 3tr5, giá 4.5tr, giá 6M)
     keyword_price = re.search(
         r"(?:giá|gia|price|thuê|thue)\s*(?:phòng|tháng|duplex|studio|ccmn)?\s*[:\-]?\s*"
         r"(?P<full>\d{1,3}(?:[.,]\d{3})+(?!\d)|\d+(?:[.,]\d+)?\s*(?:triệu|trieu|tr|k)(?:\s*\d{1,3})?\b)"
@@ -567,6 +574,18 @@ def _extract_price(raw_text: str) -> str:
             if amt >= Decimal("500000"):
                 return _format_price(amt)
 
+    # 1b. Trường hợp viết tắt 'giá 6M', 'giá 5.5m' (chỉ nhận sau từ khóa giá/price rõ ràng)
+    keyword_m_price = re.search(
+        r"\b(?:giá|gia|price)\s*(?:phòng|tháng|chốt|chot)?\s*[:\-]?\s*"
+        r"(?P<num>\d+(?:[.,]\d+)?)\s*m\b(?!(?:\s*2|\s*²|et|ét|/|2\b))",
+        raw_text,
+        re.IGNORECASE,
+    )
+    if keyword_m_price:
+        amt = _parse_number(keyword_m_price.group("num")) * Decimal("1000000")
+        if Decimal("500000") <= amt <= Decimal("100000000"):
+            return _format_price(amt)
+
     unit_pattern = re.compile(
         r"(?<!\d)(\d+(?:[.,]\d+)?)\s*"
         r"(trieu|tr|nghin|ngan|k)(?:\s*(\d{1,3}))?\b"
@@ -586,7 +605,7 @@ def _extract_price(raw_text: str) -> str:
     for line in price_lines + other_lines:
         normalized_line = _normalize(line)
         if line not in price_lines and re.search(
-            r"\b(dien|nuoc|gui xe|wifi|internet|phi|dich vu)\b",
+            r"(?<!xe )\bdien\b(?!\s*(?:tich|may|thoai|lanh))|\b(nuoc|gui xe|wifi|internet|dich vu)\b|(?<!mien\s)\bphi\b",
             normalized_line,
         ):
             continue
@@ -686,12 +705,12 @@ def _extract_address(raw_text: str) -> str:
 
     # 2. Tìm mẫu địa chỉ nhà cụ thể (số nhà, ngõ, ngách, hẻm) nằm ở bất kỳ đâu trong dòng
     for line in raw_text.splitlines():
-        m = re.search(
-            r"\b(?:số\s+\d+|ngõ\s+\d+|ngách\s+\d+|hẻm\s+\d+)[^\n,;!•*]*(?:ngõ|ngách|đường|phố|hẻm|phường)?[^\n,;!•*]*",
+        for m in re.finditer(
+            r"\b(?:số\s+(?:nhà\s+)?\d+[^\n,;!•*]*|ngõ\s+\d+[^\n,;!•*]*|ngách\s+\d+[^\n,;!•*]*|hẻm\s+\d+[^\n,;!•*]*)"
+            r"(?:\s*,\s*(?:ngõ|ngách|hẻm|đường|phố|phường|quận|huyện|thành\s+phố|tp\.?|kđt)\b[^\n,;!•*]*)*",
             line,
             re.IGNORECASE,
-        )
-        if m:
+        ):
             clean_addr = m.group(0).strip(" \t,;.-")
             clean_addr = re.split(
                 r"\s*(?:👉|📌|🏆|⭐|⚡|🏠|🏡|🔥|💥|🌟|⏰|💰|🎍|❣|✅|📍|🛑|📐|✨|🧨|📅|🚩)",
@@ -704,8 +723,10 @@ def _extract_address(raw_text: str) -> str:
                 maxsplit=1,
                 flags=re.IGNORECASE,
             )[0]
+            # Nếu chỉ dính đúng 'Số 40' đứng trước dấu phẩy mà phía sau không phải ngõ/ngách/đường -> bỏ qua để finditer kiểm tra phần sau
+            clean_addr = clean_addr.split(";")[0].strip(" \t,;.-")
             if len(clean_addr) >= 8:
-                return clean_addr.strip(" \t,;.-")
+                return clean_addr
 
     # 3. Fallback: Tiền tố 'vị trí' (thường dùng khi tin không ghi rõ số nhà)
     for line in raw_text.splitlines():
@@ -745,6 +766,24 @@ def _extract_address(raw_text: str) -> str:
                 or _extract_district(candidate)
                 or re.search(r"\b(?:ngõ|ngách|phố|đường|hẻm|chung\s*cư|ccmn|khu|làng|xã|phường)\b", candidate, re.IGNORECASE)
             ):
+                return candidate
+
+    # 5. Fallback: Cụm 'tại <số nhà> <tên đường/khu vực>' (vd: 'CHDV Tại 67 Đình Thôn - Mỹ Đình')
+    for line in raw_text.splitlines():
+        m_at = re.search(r"\btại\s+((?:số\s+)?\d+[a-z]?(?:/\d+)*\s+[^\n;!•*]+)", line, re.IGNORECASE)
+        if m_at:
+            candidate = re.split(
+                r"\s*(?:👉|📌|🏆|⭐|⚡|🏠|🏡|🔥|💥|🌟|⏰|💰|🎍|❣|✅|📍|🛑|📐|✨|🧨|📅|🚩)",
+                m_at.group(1).strip(" \t,;.-"),
+                maxsplit=1,
+            )[0]
+            candidate = re.split(
+                r"\s+(?:(?:giá(?:\s+thuê)?|trống|phòng\s+trống|diện\s+tích|dt|thang\s+máy|nội\s+thất|dịch\s+vụ|hợp\s+đồng|hđ|lưu\s+ý|cọc)\s*[:\-])",
+                candidate,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0].strip(" \t,;.-")
+            if len(candidate) >= 8 and not re.search(r"\b(?:khu\s+vực|tầng|phòng)\b", candidate[:12], re.IGNORECASE):
                 return candidate
 
     return ""

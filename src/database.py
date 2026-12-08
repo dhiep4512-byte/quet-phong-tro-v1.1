@@ -142,10 +142,16 @@ def init_db():
     
     # ---- Trigger: ngăn chặn pending images và rooms cho tin ignorable ----
     cursor.executescript("""
-        CREATE TRIGGER IF NOT EXISTS trg_block_ignorable_pending
+        DROP TRIGGER IF EXISTS trg_block_ignorable_pending;
+        CREATE TRIGGER trg_block_ignorable_pending
         BEFORE INSERT ON pending_room_images
         FOR EACH ROW
-        WHEN (SELECT is_ignorable FROM raw_messages WHERE id = NEW.room_id) = 1
+        WHEN NEW.room_id IS NOT NULL AND (
+            SELECT rm.is_ignorable
+            FROM rooms r
+            JOIN raw_messages rm ON rm.id = r.raw_message_id
+            WHERE r.id = NEW.room_id
+        ) = 1
         BEGIN
             SELECT RAISE(ABORT, 'Cannot insert pending image for ignorable message');
         END;
@@ -406,31 +412,29 @@ def insert_raw_message(group_name: str, sender: str, raw_text: str, images: list
     
     msg_hash = compute_hash(raw_text, group_name)
     conn = get_connection()
-    cursor = conn.cursor()
-    images_json = json.dumps(images or [], ensure_ascii=False)
-    
-    # Kiểm tra xem tin nhắn đã tồn tại chưa
-    cursor.execute("SELECT id, status FROM raw_messages WHERE message_hash = ?", (msg_hash,))
-    existing = cursor.fetchone()
-    if existing:
-        # Nếu tin nhắn trước đó chưa xử lý thành công (ví dụ lỗi API key), cho phép xử lý lại
-        if existing["status"] == "pending":
-            conn.close()
-            return existing["id"]
-        # Đã xử lý rồi -> Bỏ qua để chống trùng lặp
-        conn.close()
-        return None
-
     try:
-        cursor.execute("""
-        INSERT INTO raw_messages (message_hash, group_name, sender, raw_text, images_json, status)
-        VALUES (?, ?, ?, ?, ?, 'pending')
-        """, (msg_hash, group_name, sender, raw_text, images_json))
-        conn.commit()
-        raw_id = cursor.lastrowid
-        return raw_id
-    except sqlite3.IntegrityError:
-        return None
+        cursor = conn.cursor()
+        images_json = json.dumps(images or [], ensure_ascii=False)
+        
+        # Kiểm tra xem tin nhắn đã tồn tại chưa
+        cursor.execute("SELECT id, status FROM raw_messages WHERE message_hash = ?", (msg_hash,))
+        existing = cursor.fetchone()
+        if existing:
+            # Nếu tin nhắn trước đó chưa xử lý thành công (ví dụ lỗi API key), cho phép xử lý lại
+            if existing["status"] == "pending":
+                return existing["id"]
+            # Đã xử lý rồi -> Bỏ qua để chống trùng lặp
+            return None
+
+        try:
+            cursor.execute("""
+            INSERT INTO raw_messages (message_hash, group_name, sender, raw_text, images_json, status)
+            VALUES (?, ?, ?, ?, ?, 'pending')
+            """, (msg_hash, group_name, sender, raw_text, images_json))
+            conn.commit()
+            return cursor.lastrowid
+        except sqlite3.IntegrityError:
+            return None
     finally:
         conn.close()
 
@@ -587,90 +591,75 @@ def attach_images_to_room_for_message(
 
 def insert_room(raw_id: int, group_name: str, room_data: dict, fb_caption: str = "", threads_caption: str = "", status: str = "draft", scan_session_id: int = None) -> int:
     conn = get_connection()
-    cursor = conn.cursor()
-    
-    amenities_json = json.dumps(room_data.get("amenities", []), ensure_ascii=False)
-    images_json = json.dumps(room_data.get("images", []), ensure_ascii=False)
-    
-    listing_details_json = json.dumps(
-        room_data.get("listing_details", {}), ensure_ascii=False
-    )
-    cursor.execute("""
-    INSERT INTO rooms (
-        raw_message_id, group_name, title, price, area, address, district, city,
-        amenities_json, listing_details_json, contact_phone, original_text, images_json,
-        fb_caption, threads_caption, status, scan_session_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        raw_id,
-        group_name,
-        room_data.get("title", ""),
-        room_data.get("price", ""),
-        room_data.get("area", ""),
-        room_data.get("address", ""),
-        room_data.get("district", ""),
-        room_data.get("city", "TP. Hồ Chí Minh"),
-        amenities_json,
-        listing_details_json,
-        room_data.get("contact_phone", ""),
-        room_data.get("original_text", ""),
-        images_json,
-        fb_caption,
-        threads_caption,
-        status,
-        scan_session_id,
-    ))
-    
-    room_id = cursor.lastrowid
-    
-    if raw_id:
-        cursor.execute("UPDATE raw_messages SET status = 'processed' WHERE id = ?", (raw_id,))
-    
-    # ---- Trigger: ngăn chặn pending images và rooms cho tin ignorable ----
-    cursor.executescript("""
-        CREATE TRIGGER IF NOT EXISTS trg_block_ignorable_pending
-        BEFORE INSERT ON pending_room_images
-        FOR EACH ROW
-        WHEN (SELECT is_ignorable FROM raw_messages WHERE id = NEW.room_id) = 1
-        BEGIN
-            SELECT RAISE(ABORT, 'Cannot insert pending image for ignorable message');
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_block_ignorable_rooms
-        BEFORE INSERT ON rooms
-        FOR EACH ROW
-        WHEN (SELECT is_ignorable FROM raw_messages WHERE id = NEW.raw_message_id) = 1
-        BEGIN
-            SELECT RAISE(ABORT, 'Cannot create room from ignorable raw message');
-        END;
-    """)
-    # -----------------------------------------------------------
-    conn.commit()
-    conn.close()
-    return room_id
+    try:
+        cursor = conn.cursor()
+        
+        amenities_json = json.dumps(room_data.get("amenities", []), ensure_ascii=False)
+        images_json = json.dumps(room_data.get("images", []), ensure_ascii=False)
+        
+        listing_details_json = json.dumps(
+            room_data.get("listing_details", {}), ensure_ascii=False
+        )
+        cursor.execute("""
+        INSERT INTO rooms (
+            raw_message_id, group_name, title, price, area, address, district, city,
+            amenities_json, listing_details_json, contact_phone, original_text, images_json,
+            fb_caption, threads_caption, status, scan_session_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            raw_id,
+            group_name,
+            room_data.get("title", ""),
+            room_data.get("price", ""),
+            room_data.get("area", ""),
+            room_data.get("address", ""),
+            room_data.get("district", ""),
+            room_data.get("city", "TP. Hồ Chí Minh"),
+            amenities_json,
+            listing_details_json,
+            room_data.get("contact_phone", ""),
+            room_data.get("original_text", ""),
+            images_json,
+            fb_caption,
+            threads_caption,
+            status,
+            scan_session_id,
+        ))
+        
+        room_id = cursor.lastrowid
+        
+        if raw_id:
+            cursor.execute("UPDATE raw_messages SET status = 'processed' WHERE id = ?", (raw_id,))
+        
+        conn.commit()
+        return room_id
+    finally:
+        conn.close()
 
 def get_rooms(limit: int | None = 50, status: str = None, scan_session_id: int = None) -> list:
     conn = get_connection()
-    cursor = conn.cursor()
-    
-    conditions = []
-    params = []
-    if status:
-        conditions.append("status = ?")
-        params.append(status)
-    if scan_session_id is not None:
-        conditions.append("scan_session_id = ?")
-        params.append(scan_session_id)
-
-    where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-
-    if limit is not None and limit > 0:
-        cursor.execute(f"SELECT * FROM rooms {where_clause} ORDER BY id DESC LIMIT ?", params + [limit])
-    else:
-        cursor.execute(f"SELECT * FROM rooms {where_clause} ORDER BY id DESC", params)
+    try:
+        cursor = conn.cursor()
         
-    rows = [dict(row) for row in cursor.fetchall()]
-    conn.close()
+        conditions = []
+        params = []
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+        if scan_session_id is not None:
+            conditions.append("scan_session_id = ?")
+            params.append(scan_session_id)
+
+        where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+
+        if limit is not None and limit > 0:
+            cursor.execute(f"SELECT * FROM rooms {where_clause} ORDER BY id DESC LIMIT ?", params + [limit])
+        else:
+            cursor.execute(f"SELECT * FROM rooms {where_clause} ORDER BY id DESC", params)
+            
+        rows = [dict(row) for row in cursor.fetchall()]
+    finally:
+        conn.close()
     
     # Parse JSON fields
     for row in rows:
@@ -681,10 +670,12 @@ def get_rooms(limit: int | None = 50, status: str = None, scan_session_id: int =
 
 def get_room_by_id(room_id: int) -> dict:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM rooms WHERE id = ?", (room_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM rooms WHERE id = ?", (room_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     if row:
         d = dict(row)
         d["amenities"] = json.loads(d.get("amenities_json") or "[]")
@@ -985,70 +976,56 @@ def remove_room_image(room_id: int, image_path: str) -> int:
         conn.close()
 
 def update_room(room_id: int, updates: dict):
+    if not updates:
+        return
     conn = get_connection()
-    cursor = conn.cursor()
-    
-    fields = []
-    values = []
-    for k, v in updates.items():
-        if k in ["amenities", "images"]:
-            fields.append(f"{k}_json = ?")
-            values.append(json.dumps(v, ensure_ascii=False))
-        elif k == "listing_details":
-            fields.append("listing_details_json = ?")
-            values.append(json.dumps(v, ensure_ascii=False))
-        else:
-            fields.append(f"{k} = ?")
-            values.append(v)
-            
-    values.append(room_id)
-    query = f"UPDATE rooms SET {', '.join(fields)} WHERE id = ?"
-    cursor.execute(query, tuple(values))
-    # ---- Trigger: ngăn chặn pending images và rooms cho tin ignorable ----
-    cursor.executescript("""
-        CREATE TRIGGER IF NOT EXISTS trg_block_ignorable_pending
-        BEFORE INSERT ON pending_room_images
-        FOR EACH ROW
-        WHEN (SELECT is_ignorable FROM raw_messages WHERE id = NEW.room_id) = 1
-        BEGIN
-            SELECT RAISE(ABORT, 'Cannot insert pending image for ignorable message');
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS trg_block_ignorable_rooms
-        BEFORE INSERT ON rooms
-        FOR EACH ROW
-        WHEN (SELECT is_ignorable FROM raw_messages WHERE id = NEW.raw_message_id) = 1
-        BEGIN
-            SELECT RAISE(ABORT, 'Cannot create room from ignorable raw message');
-        END;
-    """)
-    # -----------------------------------------------------------
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        
+        fields = []
+        values = []
+        for k, v in updates.items():
+            if k in ["amenities", "images"]:
+                fields.append(f"{k}_json = ?")
+                values.append(json.dumps(v, ensure_ascii=False))
+            elif k == "listing_details":
+                fields.append("listing_details_json = ?")
+                values.append(json.dumps(v, ensure_ascii=False))
+            else:
+                fields.append(f"{k} = ?")
+                values.append(v)
+                
+        values.append(room_id)
+        query = f"UPDATE rooms SET {', '.join(fields)} WHERE id = ?"
+        cursor.execute(query, tuple(values))
+        conn.commit()
+    finally:
+        conn.close()
 
 def get_statistics() -> dict:
     conn = get_connection()
-    cursor = conn.cursor()
-    
-    cursor.execute("SELECT COUNT(*) FROM raw_messages")
-    total_raw = cursor.fetchone()[0]
-    
-    cursor.execute("SELECT COUNT(*) FROM rooms")
-    total_rooms = cursor.fetchone()[0]
-    
-    cursor.execute("SELECT COUNT(*) FROM rooms WHERE sheets_synced = 1")
-    sheets_synced = cursor.fetchone()[0]
-    
-    cursor.execute("SELECT COUNT(*) FROM rooms WHERE fb_posted = 1")
-    fb_posted = cursor.fetchone()[0]
-    
-    cursor.execute("SELECT COUNT(*) FROM rooms WHERE threads_posted = 1")
-    threads_posted = cursor.fetchone()[0]
-    
-    cursor.execute("SELECT COUNT(*) FROM rooms WHERE status = 'draft'")
-    pending_approval = cursor.fetchone()[0]
-    
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        
+        cursor.execute("SELECT COUNT(*) FROM raw_messages")
+        total_raw = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(*) FROM rooms")
+        total_rooms = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(*) FROM rooms WHERE sheets_synced = 1")
+        sheets_synced = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(*) FROM rooms WHERE fb_posted = 1")
+        fb_posted = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(*) FROM rooms WHERE threads_posted = 1")
+        threads_posted = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(*) FROM rooms WHERE status = 'draft'")
+        pending_approval = cursor.fetchone()[0]
+    finally:
+        conn.close()
     return {
         "total_raw_messages": total_raw,
         "total_rooms": total_rooms,

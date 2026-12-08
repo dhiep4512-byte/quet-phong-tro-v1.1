@@ -282,12 +282,14 @@ class ListingDetailsDatabaseTests(unittest.TestCase):
 
     def test_triggers_block_ignorable_rooms_and_pending_images(self):
         raw_id = database.insert_raw_message("Nhóm", "Người gửi", "Tin nhắn test")
+        valid_raw_id = database.insert_raw_message("Nhóm", "Người gửi", "Tin nhắn hợp lệ")
+        valid_room_id = database.insert_room(valid_raw_id, "Nhóm", {"title": "Phòng hợp lệ"})
         conn = database.get_connection()
         try:
             conn.execute("UPDATE raw_messages SET is_ignorable = 1 WHERE id = ?", (raw_id,))
             conn.commit()
 
-            # 1. Test block room creation
+            # 1. Test block room creation for ignorable raw message
             with self.assertRaises(sqlite3.DatabaseError) as cm_room:
                 conn.execute(
                     "INSERT INTO rooms (raw_message_id, group_name, title) VALUES (?, ?, ?)",
@@ -295,15 +297,27 @@ class ListingDetailsDatabaseTests(unittest.TestCase):
                 )
             self.assertIn("Cannot create room from ignorable raw message", str(cm_room.exception))
 
-            # 2. Test block pending images
+            # 2. Test valid room is NOT blocked even when an unrelated raw_messages row has id == valid_room_id
+            conn.execute(
+                "INSERT INTO pending_room_images (fingerprint, group_name, raw_text, images_json, room_id) VALUES (?, ?, ?, ?, ?)",
+                ("fp_valid", "Nhóm", "Text", "[]", valid_room_id),
+            )
+            conn.commit()
+
+            # 3. Test block pending images linked to a room whose raw_message became ignorable
+            conn.execute("UPDATE raw_messages SET is_ignorable = 1 WHERE id = ?", (valid_raw_id,))
+            conn.commit()
             with self.assertRaises(sqlite3.DatabaseError) as cm_pending:
                 conn.execute(
                     "INSERT INTO pending_room_images (fingerprint, group_name, raw_text, images_json, room_id) VALUES (?, ?, ?, ?, ?)",
-                    ("fp1", "Nhóm", "Text", "[]", raw_id),
+                    ("fp1", "Nhóm", "Text", "[]", valid_room_id),
                 )
             self.assertIn("Cannot insert pending image for ignorable message", str(cm_pending.exception))
         finally:
             conn.close()
+
+        # update_room với dict rỗng không gây lỗi cú pháp SQL
+        database.update_room(valid_room_id, {})
 
 if __name__ == "__main__":
     unittest.main()

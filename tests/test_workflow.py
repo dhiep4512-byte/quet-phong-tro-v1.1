@@ -11,11 +11,14 @@ class ProcessSingleMessageTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.original_db_path = database.DB_PATH
+        self.original_log_dir = workflow.LOG_DIR
         database.DB_PATH = Path(self.temp_dir.name) / "test.db"
+        workflow.LOG_DIR = Path(self.temp_dir.name) / "logs"
         database.init_db()
 
     def tearDown(self):
         database.DB_PATH = self.original_db_path
+        workflow.LOG_DIR = self.original_log_dir
         self.temp_dir.cleanup()
 
     def test_ignores_recalled_messages_without_storing_or_parsing_them(self):

@@ -5,7 +5,27 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from src import social_publisher, zalo_collector
+from src import social_publisher, zalo_collector, zalo_pairing
+
+_TEST_LOG_TMP_DIR = None
+_ORIG_PAIRING_LOG_DIR = zalo_pairing.LOG_DIR
+_ORIG_COLLECTOR_LOG_DIR = zalo_collector.LOG_DIR
+
+
+def setUpModule():
+    global _TEST_LOG_TMP_DIR
+    _TEST_LOG_TMP_DIR = tempfile.TemporaryDirectory()
+    zalo_pairing.LOG_DIR = Path(_TEST_LOG_TMP_DIR.name) / "logs"
+    zalo_collector.LOG_DIR = Path(_TEST_LOG_TMP_DIR.name) / "logs"
+
+
+def tearDownModule():
+    global _TEST_LOG_TMP_DIR
+    zalo_pairing.LOG_DIR = _ORIG_PAIRING_LOG_DIR
+    zalo_collector.LOG_DIR = _ORIG_COLLECTOR_LOG_DIR
+    if _TEST_LOG_TMP_DIR is not None:
+        _TEST_LOG_TMP_DIR.cleanup()
+        _TEST_LOG_TMP_DIR = None
 
 
 class ZaloImagePersistenceTests(unittest.TestCase):

@@ -607,6 +607,51 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(res_40m["price"], "")
         self.assertEqual(res_40m["listing_details"]["fix_price"], 0)
 
+    def test_extract_price_address_and_malformed_numbers_regressions(self):
+        # Case diện tích nằm cùng dòng giá (chữ 'diện tích' chứa 'dien' không được làm bỏ qua dòng giá)
+        msg_211 = (
+            "🌹40% hđ 9-12 tháng🌹\n"
+            "🏠 Địa chỉ : số 10 ngõ 93 Trung Kính, Cầu Giấy\n"
+            "💥Giá chốt:\n"
+            "Phòng ban công: 7tr2 ( Phòng diện tích 30m2)\n"
+        )
+        res_211 = self.processor.extract_room_info(msg_211)
+        self.assertEqual(res_211["price"], "7.2 triệu/tháng")
+
+        # Case 'giá 6M' sau từ khóa giá rõ ràng
+        msg_209 = (
+            "Số 3 ngõ 12 Mễ Trì Hạ - Nam Từ Liêm\n"
+            "💵 p301 giá 6M -\n"
+        )
+        res_209 = self.processor.extract_room_info(msg_209)
+        self.assertEqual(res_209["price"], "6 triệu/tháng")
+        self.assertEqual(res_209["listing_details"]["fix_price"], 6000000)
+
+        # Case địa chỉ dạng 'Số 40, Ngõ 230 Mễ Trì Thượng' hoặc 'Tại 67 Đình Thôn'
+        msg_345 = (
+            "Hh 40\n"
+            "Số 40, Ngõ 230 Mễ Trì Thượng\n"
+            "Check in 1/1\n"
+        )
+        res_345 = self.processor.extract_room_info(msg_345)
+        self.assertEqual(res_345["address"], "Số 40, Ngõ 230 Mễ Trì Thượng")
+
+        msg_361 = "CHDV Tại 67 Đình Thôn - Mỹ Đình - Nam Từ Liêm\nGiá 4tr7\n"
+        res_361 = self.processor.extract_room_info(msg_361)
+        self.assertEqual(res_361["address"], "67 Đình Thôn - Mỹ Đình - Nam Từ Liêm")
+
+        # Case số tiền lỗi dấu chấm/phẩy liên tiếp không gây crash Decimal InvalidOperation
+        msg_malformed = (
+            "Địa chỉ: Số 5 ngõ 10 Láng Hạ\n"
+            "Giá 4tr5\n"
+            "fix: ..\n"
+            "Điện: ... /số\n"
+            "Nước: 35.000./khối\n"
+        )
+        res_malformed = self.processor.extract_room_info(msg_malformed)
+        self.assertEqual(res_malformed["price"], "4.5 triệu/tháng")
+        self.assertTrue(is_ignorable_message(None))
+
 
 if __name__ == "__main__":
     unittest.main()

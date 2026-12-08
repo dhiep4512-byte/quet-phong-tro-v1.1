@@ -20,6 +20,9 @@ def _text_similarity(a: str, b: str) -> float:
     """
     return difflib.SequenceMatcher(None, a, b).ratio()
 
+LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
+
+
 def _log_image_issue(level: str, description: str, raw_text: str, img_count: int) -> None:
     """Append a line to logs/image_issues.log.
     level: e.g. "WARN" or "MISMATCH".
@@ -28,7 +31,7 @@ def _log_image_issue(level: str, description: str, raw_text: str, img_count: int
     img_count: number of images involved.
     """
     from datetime import datetime
-    log_dir = Path(__file__).resolve().parent.parent / "logs"
+    log_dir = LOG_DIR
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "image_issues.log"
     snippet = raw_text.replace("\n", " ")[:50].replace('"', '')
@@ -1662,13 +1665,22 @@ def _pair_page_images_with_messages(
                     target = matching_rooms[0]
 
         if target is not None:
+            is_adjacent_photo_bubble = (
+                has_source_bubble_index
+                and target.get("_bubble_index") is not None
+                and source_bubble_index != target.get("_bubble_index")
+            )
+            is_metadata_source = (
+                _is_image_attachment_metadata(source_text)
+                or is_sender_metadata_message(source_text)
+            ) if source_text else False
             # 1. Kiểm tra ranh giới bài đăng khác
             if source_text and _is_different_listing_boundary(source_text, target.get("raw_text", "")):
                 target = None
-            elif source_text:
-                # 2. Kiểm tra source_text:
+            elif source_text and not is_adjacent_photo_bubble and not is_metadata_source:
+                # 2. Kiểm tra source_text khi ảnh gắn trực tiếp trên chính bubble bài đăng hoặc khớp theo nội dung text:
                 # Nếu source_text chỉ là timestamp, reaction hoặc sticker của Zalo (dưới 15 ký tự hữu ích sau khi chuẩn hóa)
-                # thì đó là bubble metadata/reaction/sticker của Zalo đi kèm ảnh, tin tưởng target theo bubble_index
+                # thì bỏ qua kiểm tra tương đồng; ngược lại yêu cầu tương đồng >= 0.8.
                 norm_clean_source = re.sub(
                     r"\b\d{1,2}:\d{2}(?::\d{2})?\b|/-[a-z]+|:[()><oODPpdSshH=~-]+|<3|\[hình ảnh\]|\[image\]",
                     "",
