@@ -304,6 +304,20 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertTrue(positive["accepts_electric_vehicles"])
         self.assertTrue(positive["accepts_foreigners"])
 
+    def test_q06_is_not_district_6(self):
+        result = self.processor.extract_room_info(
+            "Mã Q06\n"
+            "Địa chỉ: Ngõ 219 Định Công Thượng, Hoàng Mai\n"
+            "Giá: 5tr\n"
+            "Loại phòng: Studio"
+        )
+        self.assertEqual(result["district"], "Hoàng Mai")
+        self.assertEqual(result["city"], "Hà Nội")
+
+        q6_result = self.processor.extract_room_info("Studio Q6 giá 4tr")
+        self.assertEqual(q6_result["district"], "Quận 6")
+        self.assertEqual(q6_result["city"], "TP. Hồ Chí Minh")
+
     def test_extracts_electric_vehicle_fee_for_listing_details(self):
         cases = (
             ("Nhận xe điện: 100k/tháng", "Có (100k/tháng)"),

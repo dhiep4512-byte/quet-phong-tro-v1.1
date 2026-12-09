@@ -791,9 +791,10 @@ def _extract_address(raw_text: str) -> str:
 
 def _extract_district(raw_text: str) -> str:
     normalized = _normalize(raw_text)
-    numeric = re.search(r"\b(?:quan|q)\s*\.?\s*(\d{1,2})\b", normalized)
+    numeric = re.search(r"\b(?:quan\s*\.?\s*(\d{1,2})|q\s*\.?\s*([1-9]\d?))\b", normalized)
     if numeric:
-        return f"Quận {int(numeric.group(1))}"
+        district_num = numeric.group(1) or numeric.group(2)
+        return f"Quận {int(district_num)}"
 
     districts = [
         ("cau giay", "Cầu Giấy"),
@@ -849,7 +850,7 @@ def _extract_city(raw_text: str) -> str:
     )
     if any(re.search(rf"\b{re.escape(name)}\b", normalized) for name in hanoi_districts):
         return "Hà Nội"
-    if re.search(r"\b(?:quan|q)\s*\.?\s*\d{1,2}\b", normalized):
+    if re.search(r"\b(?:quan\s*\.?\s*\d{1,2}|q\s*\.?\s*[1-9]\d?)\b", normalized):
         return "TP. Hồ Chí Minh"
     return ""
 
