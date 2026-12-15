@@ -666,6 +666,58 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(res_malformed["price"], "4.5 triệu/tháng")
         self.assertTrue(is_ignorable_message(None))
 
+    def test_q_codes_not_parsed_as_numbered_districts_or_hcm(self):
+        for code in ("Q19", "Q24", "Q17", "Q12", "Q35", "Q98"):
+            raw = (
+                f"Mã {code} 🌷 40% HĐ 12TH\n"
+                "🏠 Địa chỉ: Số nhà 6 ngõ 124/1 Phú Mỹ\n"
+                "― Phường - Xã / Quận - Huyện: Mỹ Đình / Nam Từ Liêm\n"
+                "💰 Giá: 5tr5\n"
+            )
+            res = self.processor.extract_room_info(raw)
+            self.assertEqual(res["district"], "Nam Từ Liêm", msg=f"Failed for {code}")
+            self.assertEqual(res["city"], "Hà Nội", msg=f"Failed for {code}")
+
+        # Mã Q17 không có tên quận Hà Nội cũng không được gán thành Quận 17 / TP. Hồ Chí Minh
+        res_no_hanoi_kw = self.processor.extract_room_info(
+            "Mã Q17 🌷 30% HĐ 12TH\n🏠 Địa chỉ: 184 Hoa Bằng\n💰 Giá: 3tr3\n"
+        )
+        self.assertEqual(res_no_hanoi_kw["district"], "")
+        self.assertEqual(res_no_hanoi_kw["city"], "")
+
+    def test_extract_address_ignores_slang_dc_and_parses_slash_address_and_fees(self):
+        # Case ID 1406: 'ở dc ngay )' không được khớp nhầm thành địa chỉ 'ngay )'
+        msg_1406 = (
+            "Mã NVH10\n"
+            "🏠 Số Nhà 100 ngõ 23 Xuân La - 445/46 Lạc Long Quân ( Oto đỗ cửa )\n"
+            "💰Giá: 4tr2  ( full đồ ở dc ngay )\n"
+        )
+        res_1406 = self.processor.extract_room_info(msg_1406)
+        self.assertEqual(
+            res_1406["address"],
+            "Số Nhà 100 ngõ 23 Xuân La - 445/46 Lạc Long Quân ( Oto đỗ cửa )",
+        )
+
+        # Case 👉 1/70/1395 giải phóng: nhận candidate, bóc đúng địa chỉ, điện 3k8, internet 100k
+        from src.zalo_collector import ZaloCollector
+
+        msg_gp = (
+            "👉 1/70/1395 giải phóng.\n"
+            "- 3010 studio giá 3tr8 ( ở luôn  )\n"
+            "- điện 3k8/số\n"
+            "- nước 100k/ng\n"
+            "- DV 100k/ng\n"
+            "- internet 100k/p\n"
+            "- máy giặt chung 50k/ng\n"
+            "- xe 50k/xe\n"
+        )
+        self.assertTrue(ZaloCollector._is_room_listing_candidate(msg_gp))
+        res_gp = self.processor.extract_room_info(msg_gp)
+        self.assertEqual(res_gp["address"], "1/70/1395 giải phóng")
+        self.assertEqual(res_gp["price"], "3.8 triệu/tháng")
+        self.assertEqual(res_gp["listing_details"]["electric_fee"], 3800)
+        self.assertEqual(res_gp["listing_details"]["internet_fee"], 100000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from config import load_config
 from src.database import (
     insert_raw_message,
     merge_raw_message_images,
+    has_previous_content_hash,
     insert_room,
     update_room,
     get_room_by_id,
@@ -88,27 +89,43 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
 
     config, processor, sheets, social = get_services()
     force = kwargs.get("force", False) or group_name == "Thủ công"
+    cli_msg_id = str(kwargs.get("cli_msg_id") or "").strip()
+    is_repost_hint = bool(kwargs.get("is_repost", False))
     
     # 1. Lưu tin nhắn gốc
-    raw_id = insert_raw_message(group_name, sender, raw_text, images)
+    raw_id = insert_raw_message(group_name, sender, raw_text, images, cli_msg_id=cli_msg_id)
     if raw_id is None:
-        merge_raw_message_images(group_name, raw_text, images)
+        merge_raw_message_images(group_name, raw_text, images, cli_msg_id=cli_msg_id)
         if not force:
             if auto_post:
                 from src.database import compute_hash, get_connection
 
                 conn = get_connection()
-                existing_room = conn.execute(
-                    """
-                    SELECT rooms.id, rooms.status, rooms.fb_posted, rooms.threads_posted
-                    FROM rooms
-                    JOIN raw_messages ON raw_messages.id = rooms.raw_message_id
-                    WHERE raw_messages.message_hash = ?
-                    ORDER BY rooms.id DESC
-                    LIMIT 1
-                    """,
-                    (compute_hash(raw_text, group_name),)
-                ).fetchone()
+                existing_room = None
+                if cli_msg_id:
+                    existing_room = conn.execute(
+                        """
+                        SELECT rooms.id, rooms.status, rooms.fb_posted, rooms.threads_posted
+                        FROM rooms
+                        JOIN raw_messages ON raw_messages.id = rooms.raw_message_id
+                        WHERE raw_messages.group_name = ? AND raw_messages.cli_msg_id = ?
+                        ORDER BY rooms.id DESC
+                        LIMIT 1
+                        """,
+                        (group_name.strip(), cli_msg_id),
+                    ).fetchone()
+                if existing_room is None:
+                    existing_room = conn.execute(
+                        """
+                        SELECT rooms.id, rooms.status, rooms.fb_posted, rooms.threads_posted
+                        FROM rooms
+                        JOIN raw_messages ON raw_messages.id = rooms.raw_message_id
+                        WHERE raw_messages.message_hash = ?
+                        ORDER BY rooms.id DESC
+                        LIMIT 1
+                        """,
+                        (compute_hash(raw_text, group_name, cli_msg_id=cli_msg_id),)
+                    ).fetchone()
                 conn.close()
                 if existing_room and (
                     existing_room["status"] == "failed"
@@ -131,7 +148,7 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
             }
         else:
             from src.database import compute_hash, get_connection
-            h = compute_hash(raw_text, group_name)
+            h = compute_hash(raw_text, group_name, cli_msg_id=cli_msg_id)
             conn = get_connection()
             r = conn.execute("SELECT id FROM raw_messages WHERE message_hash = ?", (h,)).fetchone()
             conn.close()
@@ -150,16 +167,28 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
         custom_phone=override_phone,
     )
 
+    is_repost = bool(
+        is_repost_hint
+        or (cli_msg_id and has_previous_content_hash(group_name, raw_text, exclude_raw_id=raw_id))
+    )
+    listing_details = dict(room_info.get("listing_details") or {})
+    title = room_info.get("title", "Phòng trọ mới")
+    if is_repost:
+        listing_details["is_repost"] = True
+        listing_details["repost_note"] = "Đăng lại"
+        if not title.startswith("[Đăng lại]"):
+            title = f"[Đăng lại] {title}"
+
     # 4. Lưu phòng vào cơ sở dữ liệu
     room_data = {
-        "title": room_info.get("title", "Phòng trọ mới"),
+        "title": title,
         "price": room_info.get("price", ""),
         "area": room_info.get("area", ""),
         "address": room_info.get("address", ""),
         "district": room_info.get("district", ""),
         "city": room_info.get("city", "TP. Hồ Chí Minh"),
         "amenities": room_info.get("amenities", []),
-        "listing_details": room_info.get("listing_details", {}),
+        "listing_details": listing_details,
         "contact_phone": override_phone or room_info.get("contact_phone", ""),
         "original_text": raw_text,
         "images": images or []

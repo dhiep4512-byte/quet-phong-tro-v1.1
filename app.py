@@ -355,6 +355,8 @@ if tab1.open is not False:
                     auto_sync_sheets=True,
                     auto_post=config.get("auto_publish", False),
                     scan_session_id=current_scan_session_id,
+                    cli_msg_id=message.get("cli_msg_id", ""),
+                    is_repost=bool(message.get("_is_repost", False)),
                 )
                 if defer_images_until_scan_complete and message.get("images"):
                     deferred_image_messages.append(

@@ -1709,8 +1709,9 @@ class BugfixRegressionTests(unittest.TestCase):
             msgs = collector.scan_group_messages(["NGUỒN PHÒNG NV HOME"])
 
         self.assertGreaterEqual(len(page.anchor_args), 1)
+        first_anc = page.anchor_args[0].get("anc") if isinstance(page.anchor_args[0], dict) and "anc" in page.anchor_args[0] else page.anchor_args[0]
         self.assertIn(
-            page.anchor_args[0].get("uid"),
+            first_anc.get("uid"),
             {"bb_msg_id_1796530001000", "bb_msg_id_1796530002000"},
         )
         room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
@@ -2285,8 +2286,10 @@ class BugfixRegressionTests(unittest.TestCase):
             msgs = collector.scan_group_messages(["NGUỒN PHÒNG NV HOME"])
 
         room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
-        self.assertEqual(len(room_msgs), 1)
-        self.assertIn("NEW99", room_msgs[0]["raw_text"])
+        # Sau mốc quét: cả 6 tin đăng lại (cliMsgId mới) và 1 tin mới NEW99 đều được thu thập, không dừng cuộn sớm
+        self.assertEqual(len(room_msgs), 7)
+        self.assertTrue(any("NEW99" in m["raw_text"] and not m.get("_is_repost") for m in room_msgs))
+        self.assertEqual(sum(1 for m in room_msgs if m.get("_is_repost")), 6)
 
     def test_has_multiple_listing_addresses_ignores_same_address_with_inline_quote_fields(self):
         from src.zalo_pairing import _has_multiple_listing_addresses

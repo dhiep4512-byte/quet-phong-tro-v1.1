@@ -1380,6 +1380,129 @@ class ZaloImagePersistenceTests(unittest.TestCase):
         self.assertEqual(len(images), 6)
         self.assertEqual(errors, [])
 
+    def test_margot_sub_room_captions_mp4_cards_and_sticker_flush(self):
+        from datetime import datetime, timedelta
+        from src.database import VIETNAM_TIMEZONE
+        from src.zalo_pairing import _attach_following_images, _is_image_attachment_metadata
+
+        self.assertTrue(_is_image_attachment_metadata("Trụ c 01.mp4 10.02 MB Tải về để xem lâu dài"))
+        self.assertFalse(zalo_collector.ZaloCollector._is_boundary_non_candidate("― 5tr5: P102 (1 khách 1 ngủ, 35m2, tầng 1) 👇"))
+        self.assertFalse(zalo_collector.ZaloCollector._is_boundary_non_candidate("184 Hoa Bằng - P 101: - 3tr3 -> 3tr2 vskk, ở luôn"))
+
+        base = datetime(2026, 12, 13, 13, 1, 0, tzinfo=VIETNAM_TIMEZONE)
+        # Kịch bản 1: 12 Phạm Văn Đồng + sticker + 261 Khâm Thiên (có nhãn phụ dài > 40 ký tự)
+        pvd_photos = [{"path": f"pvd_{i}.jpg"} for i in range(4)]
+        kt_photos = [{"path": f"kt_{i}.jpg"} for i in range(4)]
+        messages = [
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base,
+                "raw_text": "Mã Q24 🌷 30% HĐ 12TH\n🏠 Địa chỉ: Số 8, Ngách 9, Ngõ 12 Phạm Văn Đồng\n💰 Giá: 3tr3",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=35),
+                "raw_text": "",
+                "images": pvd_photos,
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=60),
+                "raw_text": "",
+                "images": [],
+                "image_errors": [],
+                "_is_sticker_separator": True,
+                "_is_boundary_only": True,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=63),
+                "raw_text": "Mã Q24 🌷 30% HĐ 12TH\n🏠 Địa chỉ: 261 Khâm Thiên\n💰 Giá: 3tr8",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=72),
+                "raw_text": "261 Khâm Thiên: P101: 4tr2 -> 3tr8 - hạ giá ở luôn",
+                "images": [],
+                "image_errors": [],
+                "_is_boundary_only": True,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=75),
+                "raw_text": "",
+                "images": kt_photos,
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+        ]
+        paired, unmatched = _attach_following_images(messages, "MARGOT REALTY - NGUỒN PHÒNG")
+        self.assertEqual(len(paired), 2)
+        self.assertEqual([i["path"] for i in paired[0]["images"]], [i["path"] for i in pvd_photos])
+        self.assertEqual([i["path"] for i in paired[1]["images"]], [i["path"] for i in kt_photos])
+        self.assertEqual(unmatched, [])
+
+        # Kịch bản 2: Ảnh mồ côi trước sticker KHÔNG được ghép ngược qua sticker sang phòng sau
+        orphan_before_sticker = [{"path": f"orp_{i}.jpg"} for i in range(3)]
+        msgs_orphan = [
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=35),
+                "raw_text": "",
+                "images": orphan_before_sticker,
+                "image_errors": [],
+                "_is_text_candidate": False,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=60),
+                "raw_text": "",
+                "images": [],
+                "image_errors": [],
+                "_is_sticker_separator": True,
+                "_is_boundary_only": True,
+            },
+            {
+                "group_name": "MARGOT REALTY - NGUỒN PHÒNG",
+                "sender": "Trà My",
+                "_sender_uid": "uid:999",
+                "_msg_time": base + timedelta(seconds=63),
+                "raw_text": "Mã Q24 🌷 30% HĐ 12TH\n🏠 Địa chỉ: 261 Khâm Thiên\n💰 Giá: 3tr8",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+            },
+        ]
+        paired2, unmatched2 = _attach_following_images(msgs_orphan, "MARGOT REALTY - NGUỒN PHÒNG")
+        self.assertEqual(len(paired2), 1)
+        self.assertEqual(paired2[0]["images"], [])
+        self.assertEqual(len(unmatched2), 1)
+        self.assertEqual([i["path"] for i in unmatched2[0]["images"]], [i["path"] for i in orphan_before_sticker])
+
 
 if __name__ == "__main__":
     unittest.main()

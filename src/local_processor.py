@@ -75,8 +75,8 @@ def is_out_of_stock_message(raw_text: str) -> bool:
             norm,
         )
     )
-    if is_detailed_listing and has_amenity_full_context:
-        # Chỉ coi là hết phòng nếu có cụm khẳng định hết phòng rõ ràng ở tiêu đề/dòng đầu
+    if is_detailed_listing:
+        # Với bài đăng chi tiết (>= 5 dòng, có giá + địa chỉ), chỉ coi là hết phòng nếu dòng đầu khẳng định hết/full/đã cọc
         first_line = non_stock_lines[0] if non_stock_lines else ""
         if not re.search(r"\b(?:da\s+het|het\s+phong|da\s+full|bao\s+full|full\s+phong|da\s+coc|da\s+chot)\b", first_line):
             return False
@@ -679,11 +679,24 @@ def _extract_phone(raw_text: str) -> str:
 
 def _extract_address(raw_text: str) -> str:
     # 1. Ưu tiên tiền tố tường minh 'địa chỉ', 'đ/c', 'đc', 'address'
+    # Tránh khớp nhầm từ viết tắt 'dc' (= 'được') đứng giữa câu như 'ở dc ngay )'
     for line in raw_text.splitlines():
-        match = re.search(
-            rf"(?:địa\s*chỉ|dia\s*chi|đ/c|d/c|đc|dc|address)\s*[:\-]?\s*(.+)",
-            line,
-            re.IGNORECASE,
+        match = (
+            re.search(
+                r"(?:^|[\s📌📍🏠🏡🏢⛳🏩👉•\-*])(?:địa\s*chỉ|dia\s*chi|đ/c|d/c|đc|dc|address)\s*[:\-]\s*(.+)",
+                line,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"(?:^|[\s📌📍🏠🏡🏢⛳🏩👉•\-*])(?:địa\s*chỉ|dia\s*chi|đ/c|d/c|address)\s+(.+)",
+                line,
+                re.IGNORECASE,
+            )
+            or re.search(
+                r"^\s*(?:[^\w\s]+\s*)*(?:đc|dc)\s+(.+)",
+                line,
+                re.IGNORECASE,
+            )
         )
         if match:
             address = match.group(1).strip(" \t,;.-")
@@ -700,8 +713,9 @@ def _extract_address(raw_text: str) -> str:
                 maxsplit=1,
                 flags=re.IGNORECASE,
             )[0]
-            if address.strip(" \t,;.-"):
-                return address.strip(" \t,;.-")
+            address = address.strip(" \t,;.-")
+            if address and not re.fullmatch(r"(?:ngay|luôn|được|dc|ạ|nhé)[)\s]*", address, re.IGNORECASE):
+                return address
 
     # 2. Tìm mẫu địa chỉ nhà cụ thể (số nhà, ngõ, ngách, hẻm) nằm ở bất kỳ đâu trong dòng
     for line in raw_text.splitlines():
@@ -786,16 +800,42 @@ def _extract_address(raw_text: str) -> str:
             if len(candidate) >= 8 and not re.search(r"\b(?:khu\s+vực|tầng|phòng)\b", candidate[:12], re.IGNORECASE):
                 return candidate
 
+    # 6. Fallback: Địa chỉ dạng gạch chéo ở đầu dòng (vd: '👉 1/70/1395 giải phóng.' hoặc '141/1194 Láng')
+    for line in raw_text.splitlines():
+        m_slash = re.match(
+            r"^\s*(?:👉|🏠|🏡|📍|🏢|⛳|🏩|•|\-|\*)?\s*(\d+[a-z]?(?:/\s*\d+[a-z]?){1,4}\s+[^\n,;!•*]{3,})$",
+            line,
+            re.IGNORECASE,
+        )
+        if m_slash:
+            cand = re.split(
+                r"\s*(?:👉|📌|🏆|⭐|⚡|🏠|🏡|🔥|💥|🌟|⏰|💰|🎍|❣|✅|📍|🛑|📐|✨|🧨|📅|🚩)",
+                m_slash.group(1).strip(" \t,;.-"),
+                maxsplit=1,
+            )[0].strip(" \t,;.-")
+            slash_count = cand.split()[0].count("/") if cand else 0
+            if len(cand) >= 8 and (
+                slash_count >= 2
+                or not re.search(r"^\d{1,2}/\d{1,2}\s+(?:trống|vào|ở|check|hết|khai)", cand, re.IGNORECASE)
+            ):
+                return cand
+
     return ""
+
+
+def _strip_listing_codes_for_district(normalized: str) -> str:
+    """Loại bỏ mã giỏ hàng (vd: 'ma q19', 'ma q24', 'q17 30%') để không nhận nhầm thành Quận."""
+    cleaned = re.sub(r"\bma\s*[:\-]?\s*[a-z]*\d+[a-z0-9/_-]*\b", " ", normalized)
+    cleaned_lines = []
+    for line in cleaned.splitlines():
+        if re.search(r"\b(?:q|m|h|st)\d+\b", line) and re.search(r"(?:\bhh\b|\d+\s*%|\bhd\s*\d)", line):
+            line = re.sub(r"\bq\d+\b", " ", line)
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
 
 
 def _extract_district(raw_text: str) -> str:
     normalized = _normalize(raw_text)
-    numeric = re.search(r"\b(?:quan\s*\.?\s*(\d{1,2})|q\s*\.?\s*([1-9]\d?))\b", normalized)
-    if numeric:
-        district_num = numeric.group(1) or numeric.group(2)
-        return f"Quận {int(district_num)}"
-
     districts = [
         ("cau giay", "Cầu Giấy"),
         ("dong da", "Đống Đa"),
@@ -822,9 +862,31 @@ def _extract_district(raw_text: str) -> str:
         ("cu chi", "Củ Chi"),
         ("can gio", "Cần Giờ"),
     ]
+    # Ưu tiên dòng cấu trúc 'Phường - Xã / Quận - Huyện: ... / <Quận>' nếu có
+    structured_match = re.search(
+        r"phuong\s*-\s*xa\s*/\s*quan\s*-\s*huyen\s*:\s*[^/\n]+/\s*([^\n,;]+)",
+        normalized,
+    )
+    if structured_match:
+        tail = structured_match.group(1).strip()
+        for normalized_name, display_name in districts:
+            if re.search(rf"\b{re.escape(normalized_name)}\b", tail):
+                return display_name
+
+    # Ưu tiên quận có tên (Hà Nội / TP.HCM) trước quận đánh số
     for normalized_name, display_name in districts:
         if re.search(rf"\b{re.escape(normalized_name)}\b", normalized):
             return display_name
+
+    # Chỉ nhận Quận 1..12 nếu không phải mã giỏ hàng (Mã Q19, Mã Q24...)
+    cleaned_for_num = _strip_listing_codes_for_district(normalized)
+    numeric = re.search(
+        r"\b(?:quan\s*\.?\s*([1-9]|1[0-2])|q\s*\.?\s*([1-9]|1[0-2]))\b",
+        cleaned_for_num,
+    )
+    if numeric:
+        district_num = numeric.group(1) or numeric.group(2)
+        return f"Quận {int(district_num)}"
     return ""
 
 
@@ -850,7 +912,8 @@ def _extract_city(raw_text: str) -> str:
     )
     if any(re.search(rf"\b{re.escape(name)}\b", normalized) for name in hanoi_districts):
         return "Hà Nội"
-    if re.search(r"\b(?:quan\s*\.?\s*\d{1,2}|q\s*\.?\s*[1-9]\d?)\b", normalized):
+    cleaned_for_num = _strip_listing_codes_for_district(normalized)
+    if re.search(r"\b(?:quan\s*\.?\s*(?:[1-9]|1[0-2])|q\s*\.?\s*(?:[1-9]|1[0-2]))\b", cleaned_for_num):
         return "TP. Hồ Chí Minh"
     return ""
 
@@ -1017,7 +1080,7 @@ def _amount_to_vnd(value: str) -> int:
         amount = _parse_number(match.group(1))
         unit = match.group(2)
         suffix = match.group(3)
-        if suffix and unit in {"trieu", "tr", "m"}:
+        if suffix and unit in {"trieu", "tr", "m", "k"}:
             amount += Decimal(suffix) / Decimal(10 ** len(suffix))
         multiplier = (
             Decimal("1000000")
@@ -1047,7 +1110,7 @@ def _extract_amount_after(label: str, raw_text: str) -> int:
 def _extract_fee(label: str, raw_text: str) -> Tuple[int, str]:
     match = re.search(
         rf"(?<!\w)(?:{label})\s*:?\s*"
-        r"([\d.,]+\s*(?:k|đ|d)?)\s*/\s*(?:1\s+)?([^\s,;()\n]+)",
+        r"([\d.,]+\s*(?:k\s*\d{0,3}|đ|d)?)\s*/\s*(?:1\s+)?([^\s,;()\n]+)",
         raw_text,
         re.IGNORECASE,
     )
@@ -1285,7 +1348,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
 
     electric_fee, _ = _extract_fee(r"điện(?!\s*chung)", raw_text)
     water_fee, water_unit = _extract_fee("nước", raw_text)
-    internet_fee, _ = _extract_fee(r"(?:mạng|net|wifi)", raw_text)
+    internet_fee, _ = _extract_fee(r"(?:mạng|net|wifi|internet)", raw_text)
     common_fee, common_unit = _extract_fee(
         r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ|dịch vụ|dich vu|dv)",
         raw_text,

@@ -132,8 +132,15 @@ def init_db():
     raw_columns = {
         row["name"] for row in cursor.execute("PRAGMA table_info(raw_messages)").fetchall()
     }
+    if "cli_msg_id" not in raw_columns:
+        cursor.execute(
+            "ALTER TABLE raw_messages ADD COLUMN cli_msg_id TEXT DEFAULT ''"
+        )
+        raw_columns.add("cli_msg_id")
     if "message_hash" in raw_columns:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_raw_hash ON raw_messages(message_hash)")
+    if "cli_msg_id" in raw_columns:
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_raw_cli_msg_id ON raw_messages(group_name, cli_msg_id)")
     pending_columns = {
         row["name"] for row in cursor.execute("PRAGMA table_info(pending_room_images)").fetchall()
     }
@@ -336,9 +343,10 @@ def _strip_zalo_reactions(text: str) -> str:
     return "\n".join(line.replace("\xa0", " ") for line in lines).strip()
 
 
-def compute_hash(text: str, group_name: str) -> str:
+def compute_hash(text: str, group_name: str, cli_msg_id: str = "") -> str:
     """Tạo hash để nhận dạng tin nhắn, bỏ qua các reaction/timestamp Zalo."""
-    cleaned = f"{group_name.strip()}::{_strip_zalo_reactions(text).strip()}"
+    cli_part = f"cli:{cli_msg_id.strip()}::" if str(cli_msg_id or "").strip() else ""
+    cleaned = f"{group_name.strip()}::{cli_part}{_strip_zalo_reactions(text).strip()}"
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
@@ -356,6 +364,67 @@ def get_existing_message_hashes(group_name: str = None) -> set:
         return {row[0] for row in cursor.fetchall() if row[0]}
     except Exception:
         return set()
+    finally:
+        conn.close()
+
+
+def get_existing_cli_msg_ids(group_name: str = None) -> set:
+    """Trả về tập hợp cli_msg_id đã quét trước đó."""
+    conn = get_connection()
+    try:
+        if group_name:
+            cursor = conn.execute(
+                "SELECT cli_msg_id FROM raw_messages WHERE group_name = ? AND cli_msg_id IS NOT NULL AND cli_msg_id != ''",
+                (group_name.strip(),),
+            )
+        else:
+            cursor = conn.execute(
+                "SELECT cli_msg_id FROM raw_messages WHERE cli_msg_id IS NOT NULL AND cli_msg_id != ''"
+            )
+        return {row[0] for row in cursor.fetchall() if row[0]}
+    except Exception:
+        return set()
+    finally:
+        conn.close()
+
+
+def has_previous_content_hash(
+    group_name: str,
+    raw_text: str,
+    exclude_raw_id: Optional[int] = None,
+) -> bool:
+    """Kiểm tra nội dung bài đăng đã từng tồn tại trong nhóm trước đó hay chưa (để gắn nhãn đăng lại)."""
+    if not raw_text:
+        return False
+    base_hash = compute_hash(raw_text, group_name)
+    norm_target = _strip_zalo_reactions(raw_text).strip()
+    conn = get_connection()
+    try:
+        if exclude_raw_id is not None:
+            row = conn.execute(
+                "SELECT id FROM raw_messages WHERE message_hash = ? AND id != ? LIMIT 1",
+                (base_hash, exclude_raw_id),
+            ).fetchone()
+            if row:
+                return True
+            rows = conn.execute(
+                "SELECT raw_text FROM raw_messages WHERE group_name = ? AND id != ? ORDER BY id DESC LIMIT 400",
+                (group_name.strip(), exclude_raw_id),
+            ).fetchall()
+        else:
+            row = conn.execute(
+                "SELECT id FROM raw_messages WHERE message_hash = ? LIMIT 1",
+                (base_hash,),
+            ).fetchone()
+            if row:
+                return True
+            rows = conn.execute(
+                "SELECT raw_text FROM raw_messages WHERE group_name = ? ORDER BY id DESC LIMIT 400",
+                (group_name.strip(),),
+            ).fetchall()
+        return any(_strip_zalo_reactions(r["raw_text"] or "").strip() == norm_target for r in rows)
+    except Exception:
+        return False
     finally:
         conn.close()
 
@@ -405,20 +474,35 @@ def _image_aliases(image):
     return [image] if image else []
 
 
-def insert_raw_message(group_name: str, sender: str, raw_text: str, images: list = None) -> int:
-    """Lưu tin nhắn gốc, trả về ID nếu là tin mới hoặc chưa xử lý xong, hoặc None nếu đã xử lý (chống trùng lặp)."""
+def insert_raw_message(
+    group_name: str,
+    sender: str,
+    raw_text: str,
+    images: list = None,
+    cli_msg_id: str = "",
+) -> int:
+    """Lưu tin nhắn gốc, trả về ID nếu là tin mới hoặc chưa xử lý xong, hoặc None nếu đã xử lý (chống trùng lặp theo cliMsgId/hash)."""
     if not raw_text or len(raw_text.strip()) < 10:
         return None
     
-    msg_hash = compute_hash(raw_text, group_name)
+    cli_key = str(cli_msg_id or "").strip()
+    msg_hash = compute_hash(raw_text, group_name, cli_msg_id=cli_key)
     conn = get_connection()
     try:
         cursor = conn.cursor()
         images_json = json.dumps(images or [], ensure_ascii=False)
         
-        # Kiểm tra xem tin nhắn đã tồn tại chưa
-        cursor.execute("SELECT id, status FROM raw_messages WHERE message_hash = ?", (msg_hash,))
-        existing = cursor.fetchone()
+        # Kiểm tra trùng lặp theo cli_msg_id trước (nếu có), sau đó mới theo message_hash
+        existing = None
+        if cli_key:
+            cursor.execute(
+                "SELECT id, status FROM raw_messages WHERE group_name = ? AND cli_msg_id = ? LIMIT 1",
+                (group_name.strip(), cli_key),
+            )
+            existing = cursor.fetchone()
+        if existing is None:
+            cursor.execute("SELECT id, status FROM raw_messages WHERE message_hash = ?", (msg_hash,))
+            existing = cursor.fetchone()
         if existing:
             # Nếu tin nhắn trước đó chưa xử lý thành công (ví dụ lỗi API key), cho phép xử lý lại
             if existing["status"] == "pending":
@@ -428,9 +512,9 @@ def insert_raw_message(group_name: str, sender: str, raw_text: str, images: list
 
         try:
             cursor.execute("""
-            INSERT INTO raw_messages (message_hash, group_name, sender, raw_text, images_json, status)
-            VALUES (?, ?, ?, ?, ?, 'pending')
-            """, (msg_hash, group_name, sender, raw_text, images_json))
+            INSERT INTO raw_messages (message_hash, group_name, sender, raw_text, images_json, status, cli_msg_id)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?)
+            """, (msg_hash, group_name, sender, raw_text, images_json, cli_key))
             conn.commit()
             return cursor.lastrowid
         except sqlite3.IntegrityError:
@@ -438,16 +522,29 @@ def insert_raw_message(group_name: str, sender: str, raw_text: str, images: list
     finally:
         conn.close()
 
-def merge_raw_message_images(group_name: str, raw_text: str, images: list = None) -> None:
+def merge_raw_message_images(
+    group_name: str,
+    raw_text: str,
+    images: list = None,
+    cli_msg_id: str = "",
+) -> None:
     if not images:
         return
 
     conn = get_connection()
     try:
-        row = conn.execute(
-            "SELECT id, images_json FROM raw_messages WHERE message_hash = ?",
-            (compute_hash(raw_text, group_name),)
-        ).fetchone()
+        cli_key = str(cli_msg_id or "").strip()
+        row = None
+        if cli_key:
+            row = conn.execute(
+                "SELECT id, images_json FROM raw_messages WHERE group_name = ? AND cli_msg_id = ? LIMIT 1",
+                (group_name.strip(), cli_key),
+            ).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT id, images_json FROM raw_messages WHERE message_hash = ?",
+                (compute_hash(raw_text, group_name),)
+            ).fetchone()
         if not row:
             return
 

@@ -36,7 +36,9 @@ def job():
                 sender=message.get("sender", "Zalo"),
                 images=message.get("images", []),
                 auto_sync_sheets=True,
-                auto_post=config.get("auto_publish", False)
+                auto_post=config.get("auto_publish", False),
+                cli_msg_id=message.get("cli_msg_id", ""),
+                is_repost=bool(message.get("_is_repost", False)),
             )
             message_key = (message["group_name"], message["raw_text"])
             is_duplicate = "đã tồn tại" in res.get("message", "").casefold()

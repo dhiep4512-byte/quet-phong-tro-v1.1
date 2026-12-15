@@ -202,6 +202,12 @@ def _group_label_is_truncated_match(candidate_text: str, group_name: str) -> boo
 
 
 def _is_image_attachment_metadata(raw_text: str) -> bool:
+    clean_raw = str(raw_text or "").replace("\xa0", " ").strip()
+    # Thẻ tệp video Zalo (vd: 'Trụ c 01.mp4 10.02 MB Tải về để xem lâu dài')
+    if re.search(r"\.(?:mp4|mov|avi|mkv|webm)\b.*\b(?:kb|mb|gb)\b", clean_raw, re.IGNORECASE) and (
+        "tải về" in clean_raw.casefold() or len(clean_raw) <= 140
+    ):
+        return True
     media_labels = {
         "ảnh", "hình ảnh", "image", "photo", "video", "hd", "original",
         "gửi ảnh original", "gửi ảnh hd", "xem ảnh gốc", "ảnh gốc"
@@ -929,7 +935,12 @@ def _is_soft_sub_label_in_context(
     ):
         return False
     norm_b = _normalize_message_text(raw_b)
-    if len(norm_b) > 40:
+    if len(norm_b) > 95:
+        return False
+    if (
+        re.search(r"\b(?:mã|ma)\s*[:\-]?\s*[a-z0-9]|\b(?:địa chỉ|dia chi|đ/c)\b", norm_b)
+        or any(em in raw_b for em in ("🌷", "🌹", "🌺"))
+    ):
         return False
     if not _is_sender_compatible(current_target, boundary_msg):
         return False
@@ -977,6 +988,7 @@ def _attach_following_images(
 
     for msg_idx, source_message in enumerate(messages):
         if source_message.get("_is_sticker_separator"):
+            _flush_leading_orphans()
             skip_following_of_duplicate = False
             duplicate_anchor_msg = None
             if current_target is not None and (

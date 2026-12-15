@@ -126,6 +126,45 @@ class ProcessSingleMessageTests(unittest.TestCase):
             conn.close()
         self.assertEqual(room_count, 0)
 
+    def test_reposted_message_with_new_cli_msg_id_creates_new_room_with_repost_note(self):
+        ai = MagicMock()
+        ai.extract_room_info.return_value = {
+            "title": "Studio Cầu Giấy - 4.5 triệu/tháng",
+            "price": "4.5 triệu/tháng",
+            "area": "28m2",
+            "address": "Số 5 ngõ 12 Cầu Giấy",
+            "district": "Cầu Giấy",
+            "city": "Hà Nội",
+            "listing_details": {"listing_code": "ST263"},
+        }
+        ai.generate_social_posts.return_value = ("FB", "Threads")
+        services = ({}, ai, MagicMock(), MagicMock())
+        raw_text = "Mã ST263\nĐịa chỉ: Số 5 ngõ 12 Cầu Giấy\nGiá 4tr5"
+
+        with patch.object(workflow, "get_services", return_value=services):
+            r1 = workflow.process_single_message(
+                raw_text, group_name="STAR HOMES 3 - NGUỒN HÀNG", cli_msg_id="1797100000001"
+            )
+            # Quét lại chính cliMsgId cũ -> phải chống trùng
+            r_dup = workflow.process_single_message(
+                raw_text, group_name="STAR HOMES 3 - NGUỒN HÀNG", cli_msg_id="1797100000001"
+            )
+            # Đăng lại nguyên nội dung với cliMsgId mới -> tạo phòng mới có ghi chú đăng lại
+            r2 = workflow.process_single_message(
+                raw_text, group_name="STAR HOMES 3 - NGUỒN HÀNG", cli_msg_id="1797200000002"
+            )
+
+        self.assertTrue(r1["success"])
+        self.assertFalse(r_dup["success"])
+        self.assertIn("đã tồn tại", r_dup["message"])
+        self.assertTrue(r2["success"])
+        self.assertNotEqual(r1["room_id"], r2["room_id"])
+
+        room2 = database.get_room_by_id(r2["room_id"])
+        self.assertTrue(room2["title"].startswith("[Đăng lại]"))
+        self.assertTrue(room2["listing_details"].get("is_repost"))
+        self.assertEqual(room2["listing_details"].get("repost_note"), "Đăng lại")
+
 
 if __name__ == "__main__":
     unittest.main()
