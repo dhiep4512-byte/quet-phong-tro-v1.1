@@ -11,6 +11,7 @@ from src.google_sheets import (
     STUDIO_APPS_SCRIPT_SAMPLE,
     STUDIO_SHEET_HEADERS,
     StudioGoogleSheetsSync,
+    _normalize_drive_folder_id,
 )
 
 
@@ -305,6 +306,17 @@ class StudioGoogleSheetsTests(unittest.TestCase):
                 "",
             ],
         )
+
+    def test_normalize_drive_folder_id_handles_slashes_and_urls(self):
+        self.assertEqual(
+            _normalize_drive_folder_id("/1C5TIY843PZNYq_wtl4gb5oup5qCxUJnO"),
+            "1C5TIY843PZNYq_wtl4gb5oup5qCxUJnO",
+        )
+        self.assertEqual(
+            _normalize_drive_folder_id("https://drive.google.com/drive/folders/1C5TIY843PZNYq_wtl4gb5oup5qCxUJnO?usp=sharing"),
+            "1C5TIY843PZNYq_wtl4gb5oup5qCxUJnO",
+        )
+        self.assertEqual(_normalize_drive_folder_id("  "), "")
 
     def test_studio_service_account_writes_studio_headers(self):
         worksheet = MagicMock()

@@ -110,6 +110,18 @@ def _area_to_m2(value: Any) -> Any:
     return int(amount) if amount == amount.to_integral_value() else float(amount)
 
 
+def _normalize_drive_folder_id(value: str) -> str:
+    """Chuẩn hóa ID thư mục Google Drive (hỗ trợ cả URL đầy đủ hoặc chuỗi có dấu '/' dư)."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    match = re.search(r"/folders/([A-Za-z0-9_-]+)", raw)
+    if match:
+        return match.group(1)
+    cleaned = raw.split("?", 1)[0].split("#", 1)[0].strip().strip("/")
+    return cleaned
+
+
 def _extract_room_column_value(
     room_data: Dict[str, Any],
     field: str,
@@ -522,7 +534,7 @@ class StudioGoogleSheetsSync(GoogleSheetsSync):
             spreadsheet_id=spreadsheet_id,
             webhook_token=webhook_token,
         )
-        self.drive_folder_id = drive_folder_id.strip() if drive_folder_id else ""
+        self.drive_folder_id = _normalize_drive_folder_id(drive_folder_id)
         self.base_dir = Path(base_dir) if base_dir else Path(__file__).resolve().parent.parent
 
     def sync_room(self, room_data: Dict[str, Any]) -> Tuple[bool, str]:

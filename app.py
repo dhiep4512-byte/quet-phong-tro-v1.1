@@ -43,7 +43,12 @@ from src.database import (
     get_scan_sessions,
 )
 from src.workflow import process_single_message, publish_room, get_services, get_studio_sheets_service
-from src.google_sheets import APPS_SCRIPT_SAMPLE, STUDIO_APPS_SCRIPT_SAMPLE, GoogleSheetsSync
+from src.google_sheets import (
+    APPS_SCRIPT_SAMPLE,
+    STUDIO_APPS_SCRIPT_SAMPLE,
+    GoogleSheetsSync,
+    _normalize_drive_folder_id,
+)
 from src.zalo_collector import ZaloCollector
 
 # Thiết lập trang giao diện
@@ -1495,7 +1500,7 @@ if tab4.open is not False:
                 "google_sheets_webhook_token": f_sheets_token.strip(),
                 "studio_google_sheets_webhook_url": f_studio_sheets_webhook.strip(),
                 "studio_google_sheets_webhook_token": f_studio_sheets_token.strip(),
-                "studio_google_drive_folder_id": f_studio_drive_folder_id.strip(),
+                "studio_google_drive_folder_id": _normalize_drive_folder_id(f_studio_drive_folder_id),
                 "facebook_enabled": f_fb_enabled,
                 "facebook_page_id": f_fb_page_id.strip(),
                 "facebook_access_token": f_fb_token.strip(),
