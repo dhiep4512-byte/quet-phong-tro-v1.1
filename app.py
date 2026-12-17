@@ -29,6 +29,7 @@ from src.database import (
     save_pending_room_images,
     save_uploaded_room_images,
     remove_room_image,
+    delete_room_local_images,
     update_room,
     get_room_by_id,
     init_db,
@@ -686,10 +687,14 @@ if tab2.open is not False:
     elif filter_status == "Đã đăng (posted)":
         status_param = "posted"
 
-    rooms = get_rooms(limit=None, status=status_param, scan_session_id=selected_session_id)
+    rooms = [
+        r
+        for r in get_rooms(limit=None, status=status_param, scan_session_id=selected_session_id)
+        if not r.get("studio_sheets_synced")
+    ]
 
     if not rooms:
-        st.info("Hiện chưa có phòng nào trong danh sách. Hãy quét Zalo hoặc dán tin nhắn thử nghiệm ở Tab 1!")
+        st.info("Hiện chưa có phòng nào chưa đẩy lên Google Sheets Studio trong danh sách. Hãy quét Zalo hoặc dán tin nhắn thử nghiệm ở Tab 1!")
     else:
         gallery_exp = st.expander(
             "🖼️ Ảnh phòng đã lưu",
@@ -946,6 +951,7 @@ if tab2.open is not False:
                                 "studio_sheets_synced": 1,
                                 "studio_drive_link": drive_link,
                             })
+                            delete_room_local_images(rm["id"])
                             synced_count += 1
                         else:
                             last_err = msg
@@ -1171,7 +1177,11 @@ if tab2.open is not False:
                                 "studio_sheets_synced": 1,
                                 "studio_drive_link": drive_link,
                             })
-                            st.success(msg)
+                            deleted_count = delete_room_local_images(r['id'])
+                            if deleted_count:
+                                st.success(f"{msg} Đã xóa {deleted_count} ảnh trên máy tính.")
+                            else:
+                                st.success(msg)
                             st.rerun()
                         else:
                             st.error(msg)

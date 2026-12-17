@@ -51,6 +51,48 @@ class ListingDetailsDatabaseTests(unittest.TestCase):
             {"lease_months": 12},
         )
 
+    def test_delete_room_local_images_deletes_unshared_files_and_clears_json(self):
+        base_dir = Path(self.temp_dir.name)
+        img_dir = base_dir / "data" / "zalo_images"
+        img_dir.mkdir(parents=True)
+        unique_img = img_dir / "unique.jpg"
+        shared_img = img_dir / "shared.jpg"
+        unique_img.write_bytes(b"unique")
+        shared_img.write_bytes(b"shared")
+
+        raw1 = database.insert_raw_message("Nhóm", "A", "Tin phòng 1")
+        raw2 = database.insert_raw_message("Nhóm", "B", "Tin phòng 2")
+        room1 = database.insert_room(
+            raw1,
+            "Nhóm",
+            {
+                "title": "Phòng 1",
+                "images": [
+                    {"path": "data/zalo_images/unique.jpg"},
+                    {"path": "data/zalo_images/shared.jpg"},
+                ],
+            },
+        )
+        room2 = database.insert_room(
+            raw2,
+            "Nhóm",
+            {
+                "title": "Phòng 2",
+                "images": [{"path": "data/zalo_images/shared.jpg"}],
+            },
+        )
+
+        deleted = database.delete_room_local_images(room1, base_dir=base_dir)
+
+        self.assertEqual(deleted, 1)
+        self.assertFalse(unique_img.exists())
+        self.assertTrue(shared_img.exists())
+        self.assertEqual(database.get_room_by_id(room1)["images"], [])
+        self.assertEqual(
+            database.get_room_by_id(room2)["images"],
+            [{"path": "data/zalo_images/shared.jpg"}],
+        )
+
     def test_adds_listing_details_column_to_legacy_database(self):
         legacy_path = Path(self.temp_dir.name) / "legacy.db"
         conn = sqlite3.connect(legacy_path)

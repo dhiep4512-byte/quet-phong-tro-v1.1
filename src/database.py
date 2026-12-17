@@ -1082,6 +1082,64 @@ def remove_room_image(room_id: int, image_path: str) -> int:
     finally:
         conn.close()
 
+
+def delete_room_local_images(room_id: int, base_dir: Optional[Path] = None) -> int:
+    """Xóa các tệp ảnh cục bộ của phòng trên máy tính và làm trống images_json sau khi đã đẩy lên Drive."""
+    root_dir = Path(base_dir) if base_dir else Path(__file__).resolve().parent.parent
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT images_json FROM rooms WHERE id = ?",
+            (room_id,),
+        ).fetchone()
+        if not row:
+            return 0
+        images = json.loads(row["images_json"] or "[]")
+        rel_paths = [
+            img.get("path", "").strip()
+            for img in images
+            if isinstance(img, dict) and img.get("path")
+        ]
+        conn.execute(
+            "UPDATE rooms SET images_json = '[]' WHERE id = ?",
+            (room_id,),
+        )
+        conn.commit()
+
+        if not rel_paths:
+            return 0
+
+        other_rows = conn.execute(
+            "SELECT images_json FROM rooms WHERE id != ?",
+            (room_id,),
+        ).fetchall()
+        referenced_elsewhere = set()
+        for other in other_rows:
+            try:
+                for img in json.loads(other["images_json"] or "[]"):
+                    if isinstance(img, dict) and img.get("path"):
+                        referenced_elsewhere.add(img["path"].strip())
+            except Exception:
+                continue
+
+        deleted_count = 0
+        root_resolved = root_dir.resolve()
+        for rel_path in set(rel_paths):
+            if rel_path in referenced_elsewhere:
+                continue
+            target_path = (root_dir / rel_path).resolve()
+            if root_resolved not in target_path.parents and target_path != root_resolved:
+                continue
+            if target_path.is_file():
+                try:
+                    target_path.unlink()
+                    deleted_count += 1
+                except OSError:
+                    pass
+        return deleted_count
+    finally:
+        conn.close()
+
 def update_room(room_id: int, updates: dict):
     if not updates:
         return
