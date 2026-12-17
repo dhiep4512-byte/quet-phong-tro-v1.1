@@ -5,34 +5,38 @@ from decimal import Decimal, InvalidOperation
 from typing import Dict, Any, Tuple
 
 SHEET_COLUMNS = [
-    ("ma", "listing_code"),
-    ("dia_chi_so", "address_number"),
-    ("ngo", "alley"),
-    ("dia_chi_chu", "address_detail"),
-    ("gia_thue", "price"),
-    ("gia_fix", "fix_price"),
-    ("hoa_hong_%", "commission_percent"),
-    ("hd_thang", "lease_months"),
-    ("loai_phong", "room_type"),
-    ("dien_tich_m2", "area"),
-    ("phong_trong", "vacant_rooms"),
-    ("ngay_vao", "available_date"),
-    ("thang_may", "elevator"),
-    ("dien_vnd_so", "electric_fee"),
-    ("nuoc_vnd", "water_fee"),
-    ("nuoc_don_vi", "water_unit"),
-    ("mang_vnd", "internet_fee"),
-    ("dv_chung_vnd", "common_service_fee"),
-    ("dv_chung_don_vi", "common_service_unit"),
-    ("may_giat_vnd", "washing_machine_fee"),
-    ("may_giat_loai", "washing_machine_type"),
-    ("phi_gui_xe_vnd", "parking_fee"),
-    ("coc", "deposit_terms"),
-    ("toi_da_nguoi", "max_occupants"),
-    ("pet", "pets"),
-    ("xe_dien", "electric_vehicles"),
-    ("gan", "nearby"),
-    ("khach_nuoc_ngoai", "foreign_guests"),
+    ("Trạng Thái", "sheet_status"),
+    ("ID", "id"),
+    ("Thời Gian", "created_at"),
+    ("Nhóm Zalo", "group_name"),
+    ("Mã tin", "listing_code"),
+    ("Địa Chỉ", "address"),
+    ("Ngõ", "alley"),
+    ("Địa chỉ chữ", "address_detail"),
+    ("Quận/Huyện", "district"),
+    ("Loại phòng", "room_type"),
+    ("Giá", "price"),
+    ("Diện Tích", "area"),
+    ("Phòng trống", "vacant_rooms"),
+    ("Ngày vào ở", "available_date"),
+    ("Hoa hồng (%)", "commission_percent"),
+    ("Hợp đồng (tháng)", "lease_months"),
+    ("Thang máy", "elevator"),
+    ("Điện (đồng)", "electric_fee"),
+    ("Nước (đồng)", "water_fee"),
+    ("Đơn vị nước", "water_unit"),
+    ("Mạng (đồng)", "internet_fee"),
+    ("Dịch vụ chung (đồng)", "common_service_fee"),
+    ("Đơn vị dịch vụ chung", "common_service_unit"),
+    ("Phí máy giặt (đồng)", "washing_machine_fee"),
+    ("Máy giặt chung/riêng", "washing_machine_type"),
+    ("Phí gửi xe (đồng)", "parking_fee"),
+    ("Tiền cọc", "deposit_terms"),
+    ("Số người tối đa", "max_occupants"),
+    ("Thú cưng", "pets"),
+    ("Xe điện", "electric_vehicles"),
+    ("Gần", "nearby"),
+    ("Khách nước ngoài", "foreign_guests"),
 ]
 SHEET_HEADERS = [header for header, _ in SHEET_COLUMNS]
 
@@ -87,10 +91,21 @@ def _build_sheet_row(room_data: Dict[str, Any]) -> list:
     details = room_data.get("listing_details") or {}
     row = []
     for _, field in SHEET_COLUMNS:
-        if field == "price":
+        if field == "sheet_status":
+            value = ""
+        elif field == "price":
             value = _price_to_vnd(room_data.get(field, ""))
         elif field == "area":
             value = _area_to_m2(room_data.get(field, ""))
+        elif field == "created_at":
+            raw_dt = room_data.get(field, "")
+            try:
+                from src.database import format_vietnam_datetime
+                value = format_vietnam_datetime(raw_dt) if raw_dt else ""
+            except Exception:
+                value = raw_dt
+        elif field in ("id", "group_name", "address", "district"):
+            value = room_data.get(field, "")
         else:
             value = details.get(field, "")
         row.append(value)
@@ -118,25 +133,91 @@ function doPost(e) {
       if (existingHeaders.join("|") !== headers.join("|")) {
         return ContentService.createTextOutput(JSON.stringify({
           "status": "error",
-          "message": "Google Sheet headers do not match the required 28-column schema."
+          "message": "Header mismatch"
         })).setMimeType(ContentService.MimeType.JSON);
       }
     }
-    sheet.getRange(1, 1, 1, headers.length).setFontWeight("bold").setBackground("#e6f2ff");
+    sheet.getRange(1, 1, 1, headers.length).setFontWeight("bold");
 
-    if (!Array.isArray(data.sheet_values) || data.sheet_values.length !== headers.length) {
+    var rowValues = data.sheet_values;
+    if (!Array.isArray(rowValues) || rowValues.length !== headers.length) {
       return ContentService.createTextOutput(JSON.stringify({
         "status": "error",
-        "message": "Expected exactly 28 sheet values."
+        "message": "Invalid sheet_values payload"
       })).setMimeType(ContentService.MimeType.JSON);
     }
-    sheet.appendRow(data.sheet_values);
-    
+    sheet.appendRow(rowValues);
+
+    var newRow = sheet.getLastRow();
+    var rule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(["Chốt", "Dẫn"], true)
+      .setAllowInvalid(false)
+      .build();
+    sheet.getRange(newRow, 1).setDataValidation(rule);
+
     return ContentService.createTextOutput(JSON.stringify({"status": "success"}))
       .setMimeType(ContentService.MimeType.JSON);
-  } catch(err) {
+  } catch (err) {
     return ContentService.createTextOutput(JSON.stringify({"status": "error", "message": err.toString()}))
       .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function onSelectionChange(e) {
+  var range = e.range;
+  var row = range.getRow();
+  if (row <= 1) return;
+
+  var sheet = range.getSheet();
+  var sheetName = sheet.getName();
+  var cache = CacheService.getUserCache();
+  var prev = cache.get("prev_sel");
+  var current = sheetName + ":" + row;
+
+  if (prev === current) return;
+
+  var cols = __SHEET_HEADERS__.length;
+  if (prev) {
+    var parts = prev.split(":");
+    var prevSheetName = parts[0];
+    var prevRow = parseInt(parts[1], 10);
+    if (prevSheetName === sheetName && prevRow > 1) {
+      sheet.getRange(prevRow, 1, 1, cols).setBackground(null);
+    } else if (prevSheetName !== sheetName && prevRow > 1) {
+      var prevSheet = e.source.getSheetByName(prevSheetName);
+      if (prevSheet) prevSheet.getRange(prevRow, 1, 1, cols).setBackground(null);
+    }
+  }
+
+  sheet.getRange(row, 1, 1, cols).setBackground("#d9ead3");
+  cache.put("prev_sel", current, 21600);
+}
+
+function onEdit(e) {
+  var range = e.range;
+  var row = range.getRow();
+  var col = range.getColumn();
+  if (col !== 1 || row <= 1) return;
+
+  var sheet = range.getSheet();
+  if (sheet.getName() === "Chốt") return;
+
+  if (String(range.getValue()).trim().toLowerCase() === "chốt") {
+    var ss = e.source;
+    var targetSheet = ss.getSheetByName("Chốt");
+    var cols = __SHEET_HEADERS__.length;
+
+    if (!targetSheet) {
+      targetSheet = ss.insertSheet("Chốt");
+      var headers = sheet.getRange(1, 1, 1, cols).getValues()[0];
+      targetSheet.appendRow(headers);
+      targetSheet.getRange(1, 1, 1, cols).setFontWeight("bold");
+    }
+
+    var rowValues = sheet.getRange(row, 1, 1, cols).getValues()[0];
+    targetSheet.appendRow(rowValues);
+    sheet.getRange(row, 1, 1, cols).setBackground(null);
+    sheet.hideRows(row);
   }
 }
 """.replace("__SHEET_HEADERS__", json.dumps(SHEET_HEADERS, ensure_ascii=False))
