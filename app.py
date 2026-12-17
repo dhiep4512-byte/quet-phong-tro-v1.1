@@ -999,11 +999,15 @@ if tab2.open is not False:
                     st.markdown(f"**Nhóm Zalo:** `{r.get('group_name') or 'Chưa rõ'}`")
                     st.markdown(f"**Vị trí:** {r.get('address')}, {r.get('district')}")
                     st.markdown(f"**Giá thuê:** `{r.get('price')}` | **Diện tích:** `{r.get('area') or 'Chưa rõ'}`")
-                    st.markdown(f"**Liên hệ:** `{r.get('contact_phone')}`")
                     st.markdown(f"**Tiện ích:** {', '.join(r.get('amenities', []))}")
                     listing_details = r.get("listing_details", {})
                     # Ẩn các trường chi tiết phí và dịch vụ phụ theo yêu cầu
                     hidden_keys = {
+                        "commission_percent",    # Hoa hồng (%)
+                        "lease_months",          # Hợp đồng (tháng)
+                        "room_type",             # Loại phòng
+                        "vacant_rooms",          # Phòng trống
+                        "elevator",              # Thang máy
                         "electric_fee",          # Điện (đồng)
                         "water_fee",             # Nước (đồng)
                         "water_unit",            # Đơn vị nước
@@ -1011,8 +1015,11 @@ if tab2.open is not False:
                         "common_service_fee",    # Dịch vụ chung (đồng)
                         "common_service_unit",   # Đơn vị dịch vụ chung
                         "washing_machine_fee",   # Phí máy giặt (đồng)
+                        "washing_machine_type",  # Máy giặt chung/riêng
+                        "deposit_terms",         # Tiền cọc
                         "pets",                  # Thú cưng
                         "electric_vehicles",     # Xe điện
+                        "foreign_guests",        # Khách nước ngoài
                     }
                     detail_rows = [
                         (label, listing_details.get(key))
@@ -1025,33 +1032,6 @@ if tab2.open is not False:
                             st.caption(f"Nhóm Zalo: {r.get('group_name')}")
                         for label, value in detail_rows:
                             st.caption(f"{label}: {value}")
-                    st.markdown(f"**Trạng thái Google Sheets:** {'✅ Đã đẩy' if r.get('sheets_synced') else '❌ Chưa đẩy'}")
-                    st.markdown(f"**Facebook:** {'✅ Đã đăng' if r.get('fb_posted') else '❌ Chưa đăng'}")
-                    st.markdown(f"**Threads:** {'✅ Đã đăng' if r.get('threads_posted') else '❌ Chưa đăng'}")
-
-                    if st.button("✨ Áp dụng mẫu bài viết mới", key=f"template_{r['id']}"):
-                        processor = src.local_processor.LocalProcessor()
-                        extracted_info = processor.extract_room_info(r.get("original_text", ""))
-                        fb_caption, threads_caption = processor.generate_social_posts(
-                            extracted_info,
-                            custom_phone=config.get("contact_phone_override", ""),
-                        )
-                        update_room(r["id"], {
-                            "fb_caption": fb_caption,
-                            "threads_caption": threads_caption,
-                        })
-                        st.rerun()
-
-                    # Nút đồng bộ Sheet riêng cho phòng này
-                    if st.button("📊 Đẩy vào Google Sheets", key=f"sync_sheet_{r['id']}"):
-                        _, _, sheets_service, _ = get_services()
-                        ok, msg = sheets_service.sync_room(r)
-                        if ok:
-                            update_room(r['id'], {"sheets_synced": 1})
-                            st.success("Đã đồng bộ lên Google Sheets!")
-                            st.rerun()
-                        else:
-                            st.error(msg)
 
                 fb_key = f"fb_cap_{r['id']}"
                 threads_key = f"th_cap_{r['id']}"
@@ -1121,6 +1101,33 @@ if tab2.open is not False:
                 with col_th:
                     st.markdown("#### 🧵 Bài Đăng Threads")
                     edited_th = st.text_area("Caption Threads:", height=220, key=threads_key)
+                    st.markdown(f"**Trạng thái Google Sheets:** {'✅ Đã đẩy' if r.get('sheets_synced') else '❌ Chưa đẩy'}")
+                    st.markdown(f"**Facebook:** {'✅ Đã đăng' if r.get('fb_posted') else '❌ Chưa đăng'}")
+                    st.markdown(f"**Threads:** {'✅ Đã đăng' if r.get('threads_posted') else '❌ Chưa đăng'}")
+
+                    if st.button("✨ Áp dụng mẫu bài viết mới", key=f"template_{r['id']}"):
+                        processor = src.local_processor.LocalProcessor()
+                        extracted_info = processor.extract_room_info(r.get("original_text", ""))
+                        fb_caption, threads_caption = processor.generate_social_posts(
+                            extracted_info,
+                            custom_phone=config.get("contact_phone_override", ""),
+                        )
+                        update_room(r["id"], {
+                            "fb_caption": fb_caption,
+                            "threads_caption": threads_caption,
+                        })
+                        st.rerun()
+
+                    # Nút đồng bộ Sheet riêng cho phòng này
+                    if st.button("📊 Đẩy vào Google Sheets", key=f"sync_sheet_{r['id']}"):
+                        _, _, sheets_service, _ = get_services()
+                        ok, msg = sheets_service.sync_room(r)
+                        if ok:
+                            update_room(r['id'], {"sheets_synced": 1})
+                            st.success("Đã đồng bộ lên Google Sheets!")
+                            st.rerun()
+                        else:
+                            st.error(msg)
 
                 # Các nút thao tác
                 btn_c1, btn_c2, btn_c3 = st.columns([1, 1, 2])
@@ -1228,7 +1235,7 @@ def get_cached_table_data(limit: int = 100, scan_session_id: int = None) -> list
 
 if tab3.open is not False:
   with tab3:
-    col_t3_title, col_t3_session, col_t3_btn = st.columns([3, 2, 1])
+    col_t3_title, col_t3_session, col_t3_btn, col_t3_sheet = st.columns([2.5, 2, 1, 1.3])
     with col_t3_title:
         st.subheader("📋 Bảng Dữ Liệu Phòng Trọ Đã Lưu Trữ")
     with col_t3_session:
@@ -1262,6 +1269,35 @@ if tab3.open is not False:
         if st.button("🔄 Làm mới dữ liệu", key="btn_refresh_tab3"):
             get_cached_table_data.clear()
             st.rerun()
+    with col_t3_sheet:
+        if st.button("📊 Đẩy lên Google Sheets", key="btn_sync_sheets_tab3"):
+            rooms_to_sync = [
+                r for r in get_rooms(limit=100000, scan_session_id=t3_selected_session_id)
+                if not r.get("sheets_synced")
+            ]
+            if not rooms_to_sync:
+                st.info("Tất cả phòng trong danh sách đã được đẩy lên Google Sheets.")
+            else:
+                _, _, sheets_service, _ = get_services()
+                progress_bar = st.progress(0)
+                synced_count = 0
+                last_err = ""
+                total_sync = len(rooms_to_sync)
+                for idx, r in enumerate(rooms_to_sync):
+                    ok, msg = sheets_service.sync_room(r)
+                    if ok:
+                        update_room(r["id"], {"sheets_synced": 1})
+                        synced_count += 1
+                    else:
+                        last_err = msg
+                    progress_bar.progress((idx + 1) / total_sync)
+                get_cached_table_data.clear()
+                if synced_count == total_sync:
+                    st.success(f"Đã đẩy {synced_count}/{total_sync} phòng lên Google Sheets!")
+                elif synced_count > 0:
+                    st.warning(f"Đã đẩy {synced_count}/{total_sync} phòng. Lỗi gần nhất: {last_err}")
+                else:
+                    st.error(f"Đẩy thất bại: {last_err}")
 
     table_data = get_cached_table_data(limit=100000, scan_session_id=t3_selected_session_id)
     if table_data:
