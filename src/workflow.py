@@ -15,7 +15,7 @@ from src.local_processor import (
     is_ignorable_message,
     is_out_of_stock_message,
 )
-from src.google_sheets import GoogleSheetsSync
+from src.google_sheets import GoogleSheetsSync, StudioGoogleSheetsSync
 from src.social_publisher import SocialPublisher
 
 LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
@@ -40,6 +40,18 @@ def get_services():
     )
     
     return config, processor, sheets, social
+
+
+def get_studio_sheets_service(config: Dict[str, Any] = None) -> StudioGoogleSheetsSync:
+    cfg = config or load_config()
+    return StudioGoogleSheetsSync(
+        mode=cfg.get("google_sheets_mode", "webhook"),
+        webhook_url=cfg.get("studio_google_sheets_webhook_url", ""),
+        webhook_token=cfg.get("studio_google_sheets_webhook_token", ""),
+        creds_path=cfg.get("google_sheets_creds_file", ""),
+        spreadsheet_id=cfg.get("studio_google_sheets_spreadsheet_id", ""),
+        drive_folder_id=cfg.get("studio_google_drive_folder_id", ""),
+    )
 
 def _log_skipped_message(reason: str, group_name: str, raw_text: str) -> None:
     try:

@@ -68,6 +68,8 @@ def init_db():
         fb_caption TEXT,
         threads_caption TEXT,
         sheets_synced INTEGER DEFAULT 0,
+        studio_sheets_synced INTEGER DEFAULT 0,
+        studio_drive_link TEXT DEFAULT '',
         fb_posted INTEGER DEFAULT 0,
         fb_post_id TEXT DEFAULT '',
         threads_posted INTEGER DEFAULT 0,
@@ -122,6 +124,14 @@ def init_db():
     if "scan_session_id" not in room_columns:
         cursor.execute(
             "ALTER TABLE rooms ADD COLUMN scan_session_id INTEGER DEFAULT NULL"
+        )
+    if "studio_sheets_synced" not in room_columns:
+        cursor.execute(
+            "ALTER TABLE rooms ADD COLUMN studio_sheets_synced INTEGER DEFAULT 0"
+        )
+    if "studio_drive_link" not in room_columns:
+        cursor.execute(
+            "ALTER TABLE rooms ADD COLUMN studio_drive_link TEXT DEFAULT ''"
         )
 
     # Các chỉ mục tối ưu tốc độ truy vấn

@@ -42,8 +42,8 @@ from src.database import (
     update_scan_session,
     get_scan_sessions,
 )
-from src.workflow import process_single_message, publish_room, get_services
-from src.google_sheets import APPS_SCRIPT_SAMPLE, GoogleSheetsSync
+from src.workflow import process_single_message, publish_room, get_services, get_studio_sheets_service
+from src.google_sheets import APPS_SCRIPT_SAMPLE, STUDIO_APPS_SCRIPT_SAMPLE, GoogleSheetsSync
 from src.zalo_collector import ZaloCollector
 
 # Thiết lập trang giao diện
@@ -161,9 +161,14 @@ with st.sidebar:
 
     # Check Sheets
     if config.get("google_sheets_webhook_url") or config.get("google_sheets_spreadsheet_id"):
-        st.markdown("📊 **Google Sheets**: <span class='badge-ok'>Sẵn sàng</span>", unsafe_allow_html=True)
+        st.markdown("📊 **Sheets Dữ Liệu**: <span class='badge-ok'>Sẵn sàng</span>", unsafe_allow_html=True)
     else:
-        st.markdown("📊 **Google Sheets**: <span class='badge-warn'>Chưa cấu hình</span>", unsafe_allow_html=True)
+        st.markdown("📊 **Sheets Dữ Liệu**: <span class='badge-warn'>Chưa cấu hình</span>", unsafe_allow_html=True)
+
+    if config.get("studio_google_sheets_webhook_url") or config.get("studio_google_sheets_spreadsheet_id"):
+        st.markdown("✍️ **Sheets Studio & Drive**: <span class='badge-ok'>Sẵn sàng</span>", unsafe_allow_html=True)
+    else:
+        st.markdown("✍️ **Sheets Studio & Drive**: <span class='badge-warn'>Chưa cấu hình</span>", unsafe_allow_html=True)
 
     # Check Facebook
     if config.get("facebook_page_id") and config.get("facebook_access_token"):
@@ -912,10 +917,41 @@ if tab2.open is not False:
                         )
                         st.rerun()
 
-        st.caption(
-            f"📌 Đang hiển thị đầy đủ **{len(rooms)}** phòng của lần quét đã chọn. "
-            "Bấm mở từng phòng để tải ảnh và biên tập bài đăng."
-        )
+        col_studio_caption, col_studio_bulk = st.columns([3, 1.5])
+        with col_studio_caption:
+            st.caption(
+                f"📌 Đang hiển thị đầy đủ **{len(rooms)}** phòng của lần quét đã chọn. "
+                "Bấm mở từng phòng để tải ảnh và biên tập bài đăng."
+            )
+        with col_studio_bulk:
+            if st.button("📊 Đẩy tất cả lên Sheets Studio & Drive", key="btn_sync_studio_bulk", width="stretch"):
+                rooms_to_sync = [r for r in rooms if not r.get("studio_sheets_synced")]
+                if not rooms_to_sync:
+                    st.info("Tất cả phòng hiển thị đã được đẩy lên Google Sheets Studio.")
+                else:
+                    studio_sheets = get_studio_sheets_service()
+                    progress_bar = st.progress(0)
+                    synced_count = 0
+                    last_err = ""
+                    total_sync = len(rooms_to_sync)
+                    for idx, rm in enumerate(rooms_to_sync):
+                        ok, msg, drive_link = studio_sheets.sync_studio_room(rm)
+                        if ok:
+                            update_room(rm["id"], {
+                                "studio_sheets_synced": 1,
+                                "studio_drive_link": drive_link,
+                            })
+                            synced_count += 1
+                        else:
+                            last_err = msg
+                        progress_bar.progress((idx + 1) / total_sync)
+                    if synced_count == total_sync:
+                        st.success(f"Đã đẩy {synced_count}/{total_sync} phòng lên Google Sheets Studio & Drive!")
+                        st.rerun()
+                    elif synced_count > 0:
+                        st.warning(f"Đã đẩy {synced_count}/{total_sync} phòng. Lỗi gần nhất: {last_err}")
+                    else:
+                        st.error(f"Đẩy thất bại: {last_err}")
 
         for r in rooms:
             room_exp = st.expander(
@@ -1101,7 +1137,9 @@ if tab2.open is not False:
                 with col_th:
                     st.markdown("#### 🧵 Bài Đăng Threads")
                     edited_th = st.text_area("Caption Threads:", height=220, key=threads_key)
-                    st.markdown(f"**Trạng thái Google Sheets:** {'✅ Đã đẩy' if r.get('sheets_synced') else '❌ Chưa đẩy'}")
+                    st.markdown(f"**Google Sheets Studio:** {'✅ Đã đẩy' if r.get('studio_sheets_synced') else '❌ Chưa đẩy'}")
+                    if r.get("studio_drive_link"):
+                        st.markdown(f"**Ảnh Google Drive:** [Mở thư mục ảnh]({r['studio_drive_link']})")
                     st.markdown(f"**Facebook:** {'✅ Đã đăng' if r.get('fb_posted') else '❌ Chưa đăng'}")
                     st.markdown(f"**Threads:** {'✅ Đã đăng' if r.get('threads_posted') else '❌ Chưa đăng'}")
 
@@ -1118,13 +1156,17 @@ if tab2.open is not False:
                         })
                         st.rerun()
 
-                    # Nút đồng bộ Sheet riêng cho phòng này
-                    if st.button("📊 Đẩy vào Google Sheets", key=f"sync_sheet_{r['id']}"):
-                        _, _, sheets_service, _ = get_services()
-                        ok, msg = sheets_service.sync_room(r)
+                    # Nút đồng bộ Sheet Studio & Google Drive riêng cho phòng này
+                    if st.button("📊 Đẩy vào Sheets Studio & Drive", key=f"sync_sheet_{r['id']}"):
+                        studio_sheets = get_studio_sheets_service()
+                        with st.spinner("Đang tải ảnh lên Google Drive và đẩy dữ liệu lên Google Sheets Studio..."):
+                            ok, msg, drive_link = studio_sheets.sync_studio_room(r)
                         if ok:
-                            update_room(r['id'], {"sheets_synced": 1})
-                            st.success("Đã đồng bộ lên Google Sheets!")
+                            update_room(r['id'], {
+                                "studio_sheets_synced": 1,
+                                "studio_drive_link": drive_link,
+                            })
+                            st.success(msg)
                             st.rerun()
                         else:
                             st.error(msg)
@@ -1391,18 +1433,34 @@ if tab4.open is not False:
         st.markdown("### 1. 🧩 Bóc Tách Cục Bộ")
         st.caption("Bóc tách tin và tạo caption trên máy bằng quy tắc, không cần API hay kết nối Gemini.")
 
-        st.markdown("### 2. 📊 Cấu Hình Google Sheets")
+        st.markdown("### 2. 📊 Cấu Hình Google Sheets & Google Drive")
+        st.markdown("#### 📋 Google Sheets - Dữ Liệu Phòng Trọ (Tab 3)")
         st.caption("Cách đơn giản nhất là dùng Apps Script Webhook (chỉ mất 1 phút thiết lập, không cần Google Cloud Console).")
-        f_sheets_webhook = st.text_input("Google Apps Script Webhook URL:", value=config.get("google_sheets_webhook_url", ""), placeholder="https://script.google.com/macros/s/.../exec")
-        f_sheets_token = st.text_input("Mã bí mật Webhook:", value=config.get("google_sheets_webhook_token", ""), type="password", help="Dùng cùng một chuỗi ngẫu nhiên dài trong Apps Script và ô này.")
+        f_sheets_webhook = st.text_input("Google Apps Script Webhook URL (Dữ Liệu Phòng Trọ):", value=config.get("google_sheets_webhook_url", ""), placeholder="https://script.google.com/macros/s/.../exec")
+        f_sheets_token = st.text_input("Mã bí mật Webhook (Dữ Liệu Phòng Trọ):", value=config.get("google_sheets_webhook_token", ""), type="password", help="Dùng cùng một chuỗi ngẫu nhiên dài trong Apps Script và ô này.")
         
-        with st.expander("👉 Bấm vào đây để xem mã Apps Script mẫu cho Google Sheets (Copy & Dán)"):
+        with st.expander("👉 Bấm vào đây để xem mã Apps Script mẫu cho Dữ Liệu Phòng Trọ (Copy & Dán)"):
             st.code(APPS_SCRIPT_SAMPLE, language="javascript")
             st.info("""
             **Cách lấy Webhook URL trong 3 bước:**
             1. Mở bảng tính Google Sheets của bạn.
             2. Chọn menu **Tiện ích mở rộng** (Extensions) ➔ **Apps Script**. Trong mã mẫu, thay `REPLACE_WITH_A_LONG_RANDOM_TOKEN` bằng một chuỗi ngẫu nhiên dài; nhập cùng chuỗi vào ô **Mã bí mật Webhook**.
             3. Nhấn **Triển khai** (Deploy) ➔ **Tùy chọn triển khai mới** (New deployment) ➔ Chọn loại **Ứng dụng web** (Web app). Chọn quyền gọi phù hợp; nếu chọn **Bất kỳ ai** (Anyone), endpoint có thể được gọi công khai nhưng yêu cầu token. Sao chép URL và dán vào ô bên trên. Mỗi lần sửa Apps Script, hãy tạo phiên bản triển khai mới.
+            """)
+
+        st.markdown("#### ✍️ Google Sheets & Google Drive - Studio Biên Tập & Duyệt Bài Đăng (Tab 2)")
+        st.caption("Bảng tính riêng cho Studio (16 cột: ID, Thời Gian, Ngõ, Địa chỉ chữ, Quận/Huyện, Loại phòng, Giá, Diện Tích, Thang máy, Tiền cọc, Số người tối đa, Thú cưng, Xe điện, Gần, Khách nước ngoài, Link Ảnh Drive) và tự động tải ảnh lên Google Drive.")
+        f_studio_sheets_webhook = st.text_input("Studio Apps Script Webhook URL:", value=config.get("studio_google_sheets_webhook_url", ""), placeholder="https://script.google.com/macros/s/.../exec")
+        f_studio_sheets_token = st.text_input("Mã bí mật Webhook Studio:", value=config.get("studio_google_sheets_webhook_token", ""), type="password", help="Dùng cùng một chuỗi ngẫu nhiên dài trong Apps Script của Studio và ô này.")
+        f_studio_drive_folder_id = st.text_input("ID Thư mục Google Drive gốc (Tùy chọn):", value=config.get("studio_google_drive_folder_id", ""), placeholder="VD: 1AbCdeFgHiJkLmNoPqRsTuVwXyZ (để trống sẽ tự tạo thư mục AnhPhongTro_Studio)")
+
+        with st.expander("👉 Bấm vào đây để xem mã Apps Script mẫu cho Studio + Google Drive (Copy & Dán)"):
+            st.code(STUDIO_APPS_SCRIPT_SAMPLE, language="javascript")
+            st.info("""
+            **Cách thiết lập Google Sheets Studio + Google Drive:**
+            1. Tạo một bảng tính Google Sheets **mới** dành riêng cho Studio.
+            2. Chọn **Tiện ích mở rộng** (Extensions) ➔ **Apps Script**, dán đoạn mã trên và thay `REPLACE_WITH_A_LONG_RANDOM_TOKEN` bằng chuỗi bí mật trùng với ô **Mã bí mật Webhook Studio**.
+            3. Nhấn **Triển khai** (Deploy) ➔ **Tùy chọn triển khai mới** (New deployment) ➔ **Ứng dụng web** (Web app), cấp quyền truy cập Google Sheets & Google Drive khi được hỏi, chọn **Bất kỳ ai** (Anyone), rồi dán URL vào ô **Studio Apps Script Webhook URL**.
             """)
 
         st.markdown("### 3. 📱 Cấu Hình Đăng Bài Tự Động (Facebook & Threads)")
@@ -1435,6 +1493,9 @@ if tab4.open is not False:
                 **config,
                 "google_sheets_webhook_url": f_sheets_webhook.strip(),
                 "google_sheets_webhook_token": f_sheets_token.strip(),
+                "studio_google_sheets_webhook_url": f_studio_sheets_webhook.strip(),
+                "studio_google_sheets_webhook_token": f_studio_sheets_token.strip(),
+                "studio_google_drive_folder_id": f_studio_drive_folder_id.strip(),
                 "facebook_enabled": f_fb_enabled,
                 "facebook_page_id": f_fb_page_id.strip(),
                 "facebook_access_token": f_fb_token.strip(),

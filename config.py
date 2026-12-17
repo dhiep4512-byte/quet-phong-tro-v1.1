@@ -6,12 +6,18 @@ CONFIG_DIR = Path(__file__).resolve().parent / "data"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 DEFAULT_CONFIG = {
-    # Google Sheets
+    # Google Sheets (Dữ Liệu Phòng Trọ)
     "google_sheets_mode": "webhook", # "webhook" or "service_account"
     "google_sheets_webhook_url": "",
     "google_sheets_webhook_token": "",
     "google_sheets_spreadsheet_id": "",
     "google_sheets_sheet_name": "DanhSachPhongTro",
+
+    # Google Sheets & Drive (Studio Biên Tập & Duyệt Bài Đăng)
+    "studio_google_sheets_webhook_url": "",
+    "studio_google_sheets_webhook_token": "",
+    "studio_google_sheets_spreadsheet_id": "",
+    "studio_google_drive_folder_id": "",
     
     # Facebook Page API
     "facebook_enabled": True,
