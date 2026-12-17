@@ -149,7 +149,10 @@ class ZaloCollector:
             return False
         norm = clean.casefold()
         if (
-            re.search(r"\b(?:hết|het|full|bảng giá|bang gia|địa chỉ|dia chi|đ/c)\b", norm)
+            re.search(
+                r"\b(?:hết|het|full(?!\s*(?:đồ|do|nội\s*thất|noi\s*that|nt\b|options?))|bảng giá|bang gia|địa chỉ|dia chi|đ/c)\b",
+                norm,
+            )
             or re.search(r"\bmã\s*[:\-]?\s*[a-z0-9]", norm)
             or any(em in text for em in ("🌷", "🌹", "🌺"))
         ):
@@ -469,6 +472,17 @@ class ZaloCollector:
     def launch_for_login(self) -> Dict[str, Any]:
         return launch_zalo_login()
 
+    @staticmethod
+    def _stable_message_key(group_name: str, message: Dict[str, Any]) -> tuple:
+        """Khóa định danh ổn định cho bài đăng giữa lượt quét chính và lượt retry
+        (ưu tiên cli_msg_id, fallback về message hash đã bỏ tên người gửi/reaction)."""
+        grp = str(group_name or message.get("group_name") or "").strip()
+        cli_id = str(message.get("cli_msg_id") or "").strip()
+        if cli_id:
+            return (grp, f"cli:{cli_id}")
+        raw_text = str(message.get("raw_text") or "")
+        return (grp, f"h:{compute_hash(raw_text, grp)}")
+
     def scan_group_messages(
         self,
         target_groups: List[str],
@@ -480,6 +494,7 @@ class ZaloCollector:
         since_timestamp: Optional[datetime] = None,
         _retry_only: Optional[set] = None,
         _retry_groups: Optional[set] = None,
+        _skip_keys: Optional[set] = None,
     ) -> List[Dict[str, Any]]:
         """
         Mở Zalo Web (dùng session đã lưu), vào từng nhóm trong danh sách và trích xuất tin nhắn mới nhất.
@@ -493,6 +508,7 @@ class ZaloCollector:
         collected_messages = []
         retry_keys = set()
         retry_groups = set()
+        pass1_succeeded_keys = set()
         _log_scan_trace(f"=== START scan_group_messages groups={target_groups} skip_existing={skip_existing} ===", reset=True)
         
         with sync_playwright() as p:
@@ -548,7 +564,7 @@ class ZaloCollector:
                         search_input = loc
                         break
 
-                for group_name in target_groups:
+                for _group_idx, group_name in enumerate(target_groups):
                     group_name = group_name.strip()
                     if not group_name:
                         continue
@@ -623,7 +639,11 @@ class ZaloCollector:
                         # Đảm bảo khung chat ở vị trí đáy ổn định trước khi đọc ngày tham chiếu và thu thập cuốn chiếu từ dưới lên
                         try:
                             prev_bottom_sig = None
-                            for _bottom_try in range(6):
+                            stable_bottom_hits = 0
+                            stable_bottom_needed = 3 if _group_idx == 0 else 2
+                            max_bottom_tries = 14 if _group_idx == 0 else 10
+                            bottom_wait_ms = 400 if _group_idx == 0 else 350
+                            for _bottom_try in range(max_bottom_tries):
                                 bottom_state = page.evaluate(
                                     f"""(sel) => {{
                                         {_FIND_SCROLL_CONTAINER_JS}
@@ -641,22 +661,25 @@ class ZaloCollector:
                                             try {{ lastNode.scrollIntoView({{ behavior: 'instant', block: 'end' }}); }} catch (e) {{}}
                                         }}
                                         if (!el && !lastNode) return null;
+                                        const lastId = lastNode ? (lastNode.id || lastNode.getAttribute('data-qid') || '') : '';
                                         return {{
                                             scrollTop: el ? el.scrollTop : 0,
                                             scrollHeight: el ? el.scrollHeight : 0,
                                             clientHeight: el ? el.clientHeight : 0,
                                             bubbleCount: nodes.length,
+                                            lastId: lastId,
                                             lastText: lastNode ? (lastNode.innerText || '').trim().slice(-80) : ''
                                         }};
                                     }}""",
                                     message_selector,
                                 )
-                                self._wait_page_ms(page, 300)
+                                self._wait_page_ms(page, bottom_wait_ms)
                                 if not isinstance(bottom_state, dict):
                                     break
                                 cur_sig = (
                                     bottom_state.get("scrollHeight", 0),
                                     bottom_state.get("bubbleCount", 0),
+                                    bottom_state.get("lastId", ""),
                                     bottom_state.get("lastText", ""),
                                 )
                                 at_bottom = (
@@ -667,7 +690,11 @@ class ZaloCollector:
                                     )
                                 )
                                 if at_bottom and cur_sig == prev_bottom_sig and bottom_state.get("bubbleCount", 0) > 0:
-                                    break
+                                    stable_bottom_hits += 1
+                                    if stable_bottom_hits >= stable_bottom_needed:
+                                        break
+                                else:
+                                    stable_bottom_hits = 0
                                 prev_bottom_sig = cur_sig
                         except Exception:
                             pass
@@ -842,6 +869,9 @@ class ZaloCollector:
                         min_processed_epoch_ms = None
                         processed_epoch_ms_set = set()
                         gap_retry_count = 0
+                        prev_step_scroll = None
+                        prev_step_top_anchor = None
+                        bottom_resync_count = 0
                         # Thu thập cuốn chiếu từ đáy lên trên để tránh virtualized list gỡ tin đáy khỏi DOM
                         for _scroll_step in range(scroll_attempts + 1):
                             step_anchor_scroll = None
@@ -862,6 +892,81 @@ class ZaloCollector:
                                     step_anchor_scroll = _s_state
                             except Exception:
                                 step_anchor_scroll = None
+
+                            # Chống nhảy cóc khi Zalo prepend tin cũ ở đỉnh (đặc biệt tại st=0->0) hoặc chèn thêm tin mới ở đáy
+                            if isinstance(step_anchor_scroll, dict) and isinstance(prev_step_scroll, dict):
+                                try:
+                                    _p_sh = float(prev_step_scroll.get("scrollHeight") or 0)
+                                    _p_st = float(prev_step_scroll.get("scrollTop") or 0)
+                                    _c_sh = float(step_anchor_scroll.get("scrollHeight") or 0)
+                                    _c_st = float(step_anchor_scroll.get("scrollTop") or 0)
+                                    _c_ch = float(step_anchor_scroll.get("clientHeight") or 800)
+                                    _d_sh = _c_sh - _p_sh
+                                    _eff_up = _d_sh - (_c_st - _p_st)
+                                    if _d_sh > 200 and _eff_up > _c_ch * 1.15:
+                                        _reanchor_res = page.evaluate(
+                                            f"""/* reanchorGuard */ (args) => {{
+                                                {_FIND_SCROLL_CONTAINER_JS}
+                                                const el = _findChatScrollEl();
+                                                if (!el) return null;
+                                                const anc = args && args.anc;
+                                                const pSt = args.pSt;
+                                                const dSh = args.dSh;
+                                                const ch = el.clientHeight || 800;
+                                                const fallbackStep = Math.max(320, Math.floor(ch * 0.45));
+                                                let anchorEl = null;
+                                                if (anc) {{
+                                                    if (anc.uid && (anc.uid.startsWith('bb_msg_id_') || anc.uid.startsWith('msg_') || anc.uid.startsWith('message-frame_'))) {{
+                                                        anchorEl = document.getElementById(anc.uid);
+                                                    }}
+                                                    if (!anchorEl && anc.qid) anchorEl = document.querySelector(`[data-qid="${{anc.qid}}"]`);
+                                                    if (!anchorEl && anc.scanUid) anchorEl = document.querySelector(`[data-zalo-scan-uid="${{anc.scanUid}}"]`);
+                                                }}
+                                                if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {{
+                                                    const aRect = anchorEl.getBoundingClientRect();
+                                                    const cRect = el.getBoundingClientRect();
+                                                    const docBottom = (aRect.bottom - cRect.top) + el.scrollTop;
+                                                    const prevDocBottom = (typeof anc.docBottom === 'number') ? anc.docBottom : null;
+                                                    const movedDown = (prevDocBottom !== null) ? (docBottom - prevDocBottom) : dSh;
+                                                    if (prevDocBottom !== null && movedDown < dSh * 0.35 && args.allowBottomResync) {{
+                                                        // Zalo vừa đồng bộ và chèn thêm tin mới ở ĐÁY khung chat
+                                                        el.scrollTop = el.scrollHeight;
+                                                        return {{ action: 'bottom_resync', scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: ch }};
+                                                    }}
+                                                    if (aRect.bottom > cRect.bottom + ch * 0.35) {{
+                                                        const targetTop = Math.max(0, Math.min(el.scrollHeight - ch, Math.round(docBottom - ch * 0.85)));
+                                                        el.scrollTop = targetTop;
+                                                        return {{ action: 'reanchor_prepend', scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: ch }};
+                                                    }}
+                                                }} else if (el.scrollTop <= 20) {{
+                                                    const targetTop = Math.max(0, Math.min(el.scrollHeight - ch, Math.round(pSt + dSh - fallbackStep)));
+                                                    el.scrollTop = targetTop;
+                                                    return {{ action: 'reanchor_prepend_fallback', scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: ch }};
+                                                }}
+                                                return null;
+                                            }}""",
+                                            {
+                                                "anc": prev_step_top_anchor,
+                                                "pSt": _p_st,
+                                                "dSh": _d_sh,
+                                                "allowBottomResync": (_scroll_step <= 3 and bottom_resync_count < 2),
+                                            },
+                                        )
+                                        if isinstance(_reanchor_res, dict) and _reanchor_res.get("action"):
+                                            _act = _reanchor_res["action"]
+                                            if _act == "bottom_resync":
+                                                bottom_resync_count += 1
+                                            self._wait_page_ms(page, 250)
+                                            step_anchor_scroll = {
+                                                "scrollTop": _reanchor_res.get("scrollTop", _c_st),
+                                                "scrollHeight": _reanchor_res.get("scrollHeight", _c_sh),
+                                                "clientHeight": _reanchor_res.get("clientHeight", _c_ch),
+                                            }
+                                            _log_scan_trace(
+                                                f"  [{_act.upper()}] group='{group_name}' step={_scroll_step} d_sh={_d_sh:.0f} eff_up={_eff_up:.0f} st={_c_st:.0f}->{step_anchor_scroll['scrollTop']:.0f}"
+                                            )
+                                except Exception:
+                                    pass
 
                             curr_bubbles = message_locator.all()
                             dom_snapshot = []
@@ -938,6 +1043,7 @@ class ZaloCollector:
                                             const uid = el.id || (bbChild ? bbChild.id : '') || (validBbAncestor ? validBbAncestor.id : '') || qid || frameId || validDid || scanUid;
                                             const elRect = el.getBoundingClientRect();
                                             const rectTop = elRect.top;
+                                            const docBottom = (elRect.bottom - rTop) + (scrollRoot && typeof scrollRoot.scrollTop === 'number' ? scrollRoot.scrollTop : 0);
                                             const inViewport = !skip && elRect.height > 0 && elRect.bottom > 0 && elRect.top < vh;
                                             const inScanBand = !skip && elRect.height > 0 && elRect.bottom >= bandTop && elRect.top <= bandBottom;
                                             let dateLabel = '';
@@ -1079,7 +1185,7 @@ class ZaloCollector:
                                                     }
                                                 }
                                             }
-                                            return { skip, uid, qid, frameId, scanUid, rectTop, inViewport, inScanBand, dateLabel, nextDateLabel, sender, senderUid, groupedWithPrev, domTime, isGroupTime, imgSrcs, albumTileCount: photoContainers.length, videoCount, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
+                                            return { skip, uid, qid, frameId, scanUid, rectTop, docBottom, inViewport, inScanBand, dateLabel, nextDateLabel, sender, senderUid, groupedWithPrev, domTime, isGroupTime, imgSrcs, albumTileCount: photoContainers.length, videoCount, rawText, nonQuoteText, hasExpandBtn, hasMedia, allImgsReady, hasSticker, hasPlusOverlay, plusCount };
                                         });
                                     }""",
                                     message_selector,
@@ -1486,12 +1592,13 @@ class ZaloCollector:
                                             "uid": str(snap.get("uid") or ""),
                                             "qid": str(snap.get("qid") or ""),
                                             "scanUid": str(snap.get("scanUid") or ""),
+                                            "docBottom": snap.get("docBottom"),
                                         }
 
                                     if epoch_b_time is not None:
                                         cur_ms = int(epoch_b_time.timestamp() * 1000)
                                         processed_epoch_ms_set.add(cur_ms)
-                                        if min_processed_epoch_ms is not None and cur_ms < min_processed_epoch_ms - 180000:
+                                        if min_processed_epoch_ms is not None and cur_ms < min_processed_epoch_ms - 45000:
                                             idb_ts_list = idb_meta.get("msg_timestamps") or []
                                             missed_ts = [
                                                 t for t in idb_ts_list
@@ -1917,6 +2024,8 @@ class ZaloCollector:
                                                 "_is_sticker_separator": is_sticker_sep,
                                                 "raw_text": text,
                                                 "sender": sender_name,
+                                                "_sender_uid": sender_uid,
+                                                "_grouped_with_prev": bool(snap.get("groupedWithPrev")),
                                                 "_msg_time": b_time,
                                                 "_bubble_index": 0,
                                                 "_bubble_key": bubble_key,
@@ -1932,6 +2041,8 @@ class ZaloCollector:
                                                     "_is_sender_marker": True,
                                                     "raw_text": text,
                                                     "sender": sender_name,
+                                                    "_sender_uid": sender_uid,
+                                                    "_grouped_with_prev": bool(snap.get("groupedWithPrev")),
                                                     "_msg_time": b_time,
                                                     "_bubble_index": 0,
                                                     "_bubble_key": bubble_key,
@@ -2222,6 +2333,11 @@ class ZaloCollector:
                                 if isinstance(step_anchor_scroll, dict) and isinstance(step_anchor_scroll.get("scrollTop"), (int, float))
                                 else None
                             )
+                            anchor_sh_val = (
+                                float(step_anchor_scroll.get("scrollHeight"))
+                                if isinstance(step_anchor_scroll, dict) and isinstance(step_anchor_scroll.get("scrollHeight"), (int, float))
+                                else None
+                            )
                             try:
                                 if step_gap_detected and gap_retry_count < 2:
                                     gap_retry_count += 1
@@ -2241,15 +2357,20 @@ class ZaloCollector:
                                         f"""/* anchorTop */ (args) => {{
                                             const anc = (args && args.anc) ? args.anc : args;
                                             const anchorSt = (args && typeof args.anchorSt === 'number') ? args.anchorSt : null;
+                                            const anchorSh = (args && typeof args.anchorSh === 'number') ? args.anchorSh : null;
                                             {_FIND_SCROLL_CONTAINER_JS}
                                             const el = _findChatScrollEl();
                                             if (!el) return null;
                                             const before = el.scrollTop;
                                             const ch = el.clientHeight || 800;
+                                            const curSh = el.scrollHeight || 0;
+                                            const deltaSh = (anchorSh !== null && curSh > anchorSh) ? (curSh - anchorSh) : 0;
+                                            // Bù phần chiều cao Zalo vừa prepend ở đỉnh để không giật scrollTop về tọa độ cũ
+                                            const effectiveAnchorSt = (anchorSt !== null) ? (anchorSt + deltaSh) : null;
                                             const fallbackStep = Math.max(320, Math.floor(ch * 0.45));
                                             const maxJump = Math.max(400, Math.floor(ch * 0.75));
-                                            const minAllowedTop = (anchorSt !== null) ? Math.max(0, anchorSt - maxJump) : 0;
-                                            if (anchorSt !== null && before <= minAllowedTop + 10) {{
+                                            const minAllowedTop = (effectiveAnchorSt !== null) ? Math.max(0, effectiveAnchorSt - maxJump) : 0;
+                                            if (effectiveAnchorSt !== null && before <= minAllowedTop + 10) {{
                                                 // scrollIntoView trong bước đã tự cuộn lên đủ xa -> giữ nguyên vị trí để không bỏ sót vùng quét
                                                 return {{ before, after: before, step: 0, anchored: false, clamped: true }};
                                             }}
@@ -2277,17 +2398,20 @@ class ZaloCollector:
                                                     }}
                                                 }}
                                             }}
-                                            const baseTop = (anchorSt !== null) ? Math.min(before, anchorSt) : before;
+                                            const baseTop = (effectiveAnchorSt !== null) ? Math.min(before, effectiveAnchorSt) : before;
                                             const targetTop = Math.max(minAllowedTop, baseTop - fallbackStep);
                                             el.scrollTop = targetTop;
                                             return {{ before, after: el.scrollTop, step: Math.round(before - el.scrollTop), anchored: false }};
                                         }}""",
-                                        {"anc": top_anchor_info, "anchorSt": anchor_st_val},
+                                        {"anc": top_anchor_info, "anchorSt": anchor_st_val, "anchorSh": anchor_sh_val},
                                     )
                                 if isinstance(scroll_res, dict) and scroll_res.get("after") == scroll_res.get("before") and not scroll_res.get("clamped"):
                                     page.mouse.wheel(0, -350)
                             except Exception:
                                 pass
+                            prev_step_scroll = step_anchor_scroll
+                            if top_anchor_info:
+                                prev_step_top_anchor = top_anchor_info
                             self._wait_page_ms(page, 350)
                             prev_step_keys = step_seen_keys
                             last_scroll_moved = (
@@ -2733,18 +2857,43 @@ class ZaloCollector:
                             if on_unmatched_images:
                                 on_unmatched_images(message)
                         group_had_failure = False
+                        retry_existing_cli_ids = (
+                            get_existing_cli_msg_ids(group_name)
+                            if (_retry_only is not None and skip_existing)
+                            else set()
+                        )
+                        retry_existing_hashes = (
+                            get_existing_message_hashes(group_name)
+                            if (_retry_only is not None and skip_existing)
+                            else set()
+                        )
                         for message in messages_to_process:
                             message.pop("_bubble_index", None)
                             message.pop("_msg_time", None)
                             message.pop("_sender_uid", None)
                             message.pop("_grouped_with_prev", None)
-                            message_key = (group_name, message["raw_text"])
+                            message_key = self._stable_message_key(group_name, message)
                             if (
                                 _retry_only is not None
                                 and message_key not in _retry_only
                                 and group_name not in (_retry_groups or set())
                             ):
-                                continue
+                                # Ở lượt retry, vẫn nhận các phòng bị sót ở lượt 1 (chưa thành công ở lượt 1 và chưa có trong DB)
+                                is_recovered_missed = False
+                                if (
+                                    message.get("_is_text_candidate", False)
+                                    and message_key not in (_skip_keys or set())
+                                ):
+                                    m_cli = str(message.get("cli_msg_id") or "").strip()
+                                    m_hash = compute_hash(message.get("raw_text", ""), group_name)
+                                    already_in_db = (
+                                        (bool(m_cli) and m_cli in retry_existing_cli_ids)
+                                        or (m_hash in retry_existing_hashes)
+                                    )
+                                    if not already_in_db:
+                                        is_recovered_missed = True
+                                if not is_recovered_missed:
+                                    continue
 
                             image_errors = message["image_errors"]
                             collected_messages.append(message)
@@ -2763,6 +2912,8 @@ class ZaloCollector:
                                     group_had_failure = True
                                     if _retry_only is None and is_candidate:
                                         retry_keys.add(message_key)
+                                elif _retry_only is None:
+                                    pass1_succeeded_keys.add(message_key)
                                 
                         # Cập nhật thời gian quét cuối cùng cho nhóm hiện tại khi không có lỗi retry.
                         try:
@@ -2825,18 +2976,19 @@ class ZaloCollector:
                     since_timestamp=since_timestamp,
                     _retry_only=retry_keys,
                     _retry_groups=retry_groups,
+                    _skip_keys=pass1_succeeded_keys,
                 )
                 retried_by_key = {
-                    (message["group_name"], message["raw_text"]): message
+                    self._stable_message_key(message["group_name"], message): message
                     for message in retried_messages
                 }
                 original_keys = {
-                    (message["group_name"], message["raw_text"])
+                    self._stable_message_key(message["group_name"], message)
                     for message in collected_messages
                 }
                 collected_messages = [
                     retried_by_key.get(
-                        (message["group_name"], message["raw_text"]),
+                        self._stable_message_key(message["group_name"], message),
                         message,
                     )
                     for message in collected_messages
@@ -2844,11 +2996,11 @@ class ZaloCollector:
                 collected_messages.extend(
                     message
                     for message in retried_messages
-                    if (message["group_name"], message["raw_text"]) not in original_keys
+                    if self._stable_message_key(message["group_name"], message) not in original_keys
                 )
             except Exception as error:
                 for message in collected_messages:
-                    if (message["group_name"], message["raw_text"]) in retry_keys:
+                    if self._stable_message_key(message["group_name"], message) in retry_keys:
                         message["retry_error"] = str(error)
                 for group_name in retry_groups:
                     collected_messages.append({

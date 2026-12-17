@@ -365,7 +365,12 @@ if tab1.open is not False:
                             "images": list(message["images"]),
                         }
                     )
-                message_key = (message["group_name"], message["raw_text"])
+                cli_id_key = str(message.get("cli_msg_id") or "").strip()
+                message_key = (
+                    (message["group_name"], f"cli:{cli_id_key}")
+                    if cli_id_key
+                    else (message["group_name"], message["raw_text"])
+                )
                 if message_key not in scan_stats["seen"]:
                     scan_stats["seen"].add(message_key)
                     scan_stats["scanned"] += 1
@@ -1262,9 +1267,43 @@ if tab3.open is not False:
     if table_data:
 
         # Render as HTML to avoid Streamlit's Arrow dependency for dataframes.
-        display_rows = table_data[:200]
-        if len(table_data) > 200:
-            st.caption(f"Đang hiển thị 200 / {len(table_data)} phòng mới nhất (tải file CSV bên dưới để xem toàn bộ).")
+        total_rows = len(table_data)
+        page_size_options = ["Tất cả", 200, 500]
+        default_page_size_idx = 0 if total_rows <= 500 else 1
+        col_pg_info, col_pg_size, col_pg_num = st.columns([3, 1.2, 1.2])
+        with col_pg_size:
+            selected_page_size = st.selectbox(
+                "Số dòng / trang:",
+                page_size_options,
+                index=default_page_size_idx,
+                key=f"tab3_page_size_{t3_selected_session_id}",
+            )
+        if selected_page_size == "Tất cả":
+            display_rows = table_data
+            with col_pg_info:
+                st.caption(f"Đang hiển thị đầy đủ **{total_rows} / {total_rows}** phòng.")
+        else:
+            pg_size = int(selected_page_size)
+            total_pages = max(1, (total_rows + pg_size - 1) // pg_size)
+            with col_pg_num:
+                cur_page = int(
+                    st.number_input(
+                        f"Trang (1 - {total_pages}):",
+                        min_value=1,
+                        max_value=total_pages,
+                        value=1,
+                        step=1,
+                        key=f"tab3_page_num_{t3_selected_session_id}_{pg_size}",
+                    )
+                )
+            start_idx = (cur_page - 1) * pg_size
+            end_idx = min(total_rows, start_idx + pg_size)
+            display_rows = table_data[start_idx:end_idx]
+            with col_pg_info:
+                st.caption(
+                    f"Đang hiển thị phòng thứ **{start_idx + 1}–{end_idx}** / **{total_rows}** phòng "
+                    f"(Trang {cur_page}/{total_pages})."
+                )
         headers = list(display_rows[0].keys())
         header_html = "".join(
             f"<th style='text-align:left;padding:10px;background:#f1f5f9;color:#0f172a;font-weight:700;font-size:13px;border-bottom:2px solid #cbd5e1;white-space:nowrap;{'min-width:360px;' if header == 'Gần' else ''}'>"

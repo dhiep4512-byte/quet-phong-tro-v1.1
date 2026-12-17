@@ -944,7 +944,7 @@ def _is_soft_sub_label_in_context(
         return False
     if not _is_sender_compatible(current_target, boundary_msg):
         return False
-    if not _is_time_compatible(current_target, boundary_msg, direction="following", max_gap_minutes=2):
+    if not _is_time_compatible(current_target, boundary_msg, direction="following", max_gap_minutes=5):
         return False
     for nxt in upcoming_messages:
         if nxt.get("_is_sender_marker"):
@@ -1122,6 +1122,10 @@ def _attach_following_images(
                             for after_nxt in messages[nxt_idx + 1:]:
                                 if after_nxt.get("_is_boundary_only") or after_nxt.get("_is_duplicate_listing") or after_nxt.get("_is_sticker_separator") or after_nxt.get("_is_text_candidate"):
                                     break
+                                if after_nxt.get("_is_sender_marker"):
+                                    if not _is_sender_compatible(nxt, after_nxt):
+                                        break
+                                    continue
                                 if not (after_nxt.get("_grouped_with_prev") or after_nxt.get("grouped_with_prev")):
                                     break
                                 if after_nxt.get("images") and _is_sender_compatible(nxt, after_nxt) and _is_time_compatible(nxt, after_nxt, direction="following", max_gap_minutes=1):

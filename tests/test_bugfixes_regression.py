@@ -3539,6 +3539,283 @@ class BugfixRegressionTests(unittest.TestCase):
 
         self.assertTrue(is_ignored_image_url("https://s120-ava-grp-talk.zadn.vn/abc123.jpg"))
 
+    def test_room_1967_sender_marker_between_next_room_and_images_does_not_steal_prev_room_images(self):
+        """ID 1967 (NEW HOMES 03): sender_marker ('Trục 01-5tr3') thiếu _grouped_with_prev không làm nhầm phòng sau thiếu ảnh."""
+        t0 = datetime(2026, 12, 16, 10, 18, 35, tzinfo=VIETNAM_TIMEZONE)
+        messages = [
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "_sender_uid": "",
+                "_grouped_with_prev": True,
+                "raw_text": "🌹12th 40%\nMã : NH981\n🏡 Địa chỉ : Số nhà 26 ngõ 296 Lĩnh Nam - Hoàng Mai",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+                "_msg_time": t0,
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "_sender_uid": "uid:5206622329208416121",
+                "_grouped_with_prev": False,
+                "raw_text": "a\nBùi Thu Hằng\n00:59",
+                "images": [{"url": f"https://zalo.example/r1967_{i}.jpg", "path": f"r1967_{i}.jpg"} for i in range(5)],
+                "image_errors": [],
+                "_is_text_candidate": False,
+                "_msg_time": t0 + timedelta(seconds=2),
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "_sender_uid": "",
+                "_grouped_with_prev": True,
+                "raw_text": "🌹12th 40%\nMã : NH981\n🏡 Địa chỉ : Số nhà 35 ngõ 260 ngõ Chợ Khâm Thiên - Đống Đa",
+                "images": [],
+                "image_errors": [],
+                "_is_text_candidate": True,
+                "_msg_time": t0 + timedelta(seconds=6),
+            },
+            {
+                "_is_sender_marker": True,
+                "raw_text": "Trục 01-5tr3",
+                "sender": "Bùi Thu Hằng",
+                "_msg_time": t0 + timedelta(seconds=10),
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "_sender_uid": "uid:5206622329208416121",
+                "_grouped_with_prev": True,
+                "raw_text": "00:47",
+                "images": [{"url": f"https://zalo.example/r1968a_{i}.jpg", "path": f"r1968a_{i}.jpg"} for i in range(5)],
+                "image_errors": [],
+                "_is_text_candidate": False,
+                "_msg_time": t0 + timedelta(seconds=13),
+            },
+            {
+                "_is_sender_marker": True,
+                "raw_text": "Trục02-5tr1",
+                "sender": "Bùi Thu Hằng",
+                "_msg_time": t0 + timedelta(seconds=17),
+            },
+            {
+                "group_name": "NEW HOMES 03 🏡",
+                "sender": "Bùi Thu Hằng",
+                "_sender_uid": "uid:5206622329208416121",
+                "_grouped_with_prev": True,
+                "raw_text": "",
+                "images": [{"url": f"https://zalo.example/r1968b_{i}.jpg", "path": f"r1968b_{i}.jpg"} for i in range(4)],
+                "image_errors": [],
+                "_is_text_candidate": False,
+                "_msg_time": t0 + timedelta(seconds=19),
+            },
+        ]
+        paired, unmatched = _prepare_group_messages("NEW HOMES 03 🏡", messages)
+        self.assertEqual(len(paired), 2)
+        self.assertEqual(len(paired[0]["images"]), 5)
+        self.assertEqual(len(paired[1]["images"]), 9)
+        self.assertEqual(unmatched, [])
+
+    def test_room_1916_sub_album_label_allows_full_do_and_rejects_full_phong(self):
+        """ID 1916 (LAN GẤU HOME): 'P503 - Giá 7tr3 ( Full Đồ ) ...' là nhãn phòng con, không phải ranh giới hết phòng."""
+        self.assertTrue(
+            ZaloCollector._is_sub_album_label(
+                "P503 - Giá 7tr3  ( Full Đồ ) . giá 6tr7 ( Nội thất cơ bản )"
+            )
+        )
+        self.assertFalse(
+            ZaloCollector._is_boundary_non_candidate(
+                "P503 - Giá 7tr3  ( Full Đồ ) . giá 6tr7 ( Nội thất cơ bản )"
+            )
+        )
+        self.assertFalse(ZaloCollector._is_sub_album_label("P503 đã full phòng"))
+        self.assertFalse(ZaloCollector._is_sub_album_label("Tòa này hết phòng rồi"))
+
+    def test_stable_message_key_matches_with_or_without_sender_prefix(self):
+        """ID 1817 (STAR HOMES 3): Khóa retry ổn định khớp nhau dù lượt 1 có tên người gửi còn lượt 2 bị gộp không có tên."""
+        msg_pass1 = {
+            "group_name": "STAR HOMES 3 - NGUỒN HÀNG",
+            "cli_msg_id": "1797396226979",
+            "raw_text": "Nguyễn\xa0Hải\xa0Yến\nMã ST274(kiên)\n🌹30%\n🏡Địa chỉ số 21 Dịch Vọng",
+        }
+        msg_pass2 = {
+            "group_name": "STAR HOMES 3 - NGUỒN HÀNG",
+            "cli_msg_id": "1797396226979",
+            "raw_text": "Mã ST274(kiên)\n🌹30%\n🏡Địa chỉ số 21 Dịch Vọng",
+        }
+        self.assertEqual(
+            ZaloCollector._stable_message_key("STAR HOMES 3 - NGUỒN HÀNG", msg_pass1),
+            ZaloCollector._stable_message_key("STAR HOMES 3 - NGUỒN HÀNG", msg_pass2),
+        )
+        # Fallback khi không có cli_msg_id vẫn khớp nhờ _strip_zalo_reactions cắt dòng tên người gửi
+        msg_no_cli_1 = {**msg_pass1, "cli_msg_id": ""}
+        msg_no_cli_2 = {**msg_pass2, "cli_msg_id": ""}
+        self.assertEqual(
+            ZaloCollector._stable_message_key("STAR HOMES 3 - NGUỒN HÀNG", msg_no_cli_1),
+            ZaloCollector._stable_message_key("STAR HOMES 3 - NGUỒN HÀNG", msg_no_cli_2),
+        )
+
+    def test_retry_pass_recovers_missed_rooms_while_skipping_pass1_succeeded_rooms(self):
+        """STAR HOMES 3 Pass 2: Lượt retry vừa retry phòng lỗi, vừa thu nhận phòng bị sót ở lượt 1, không gọi lại phòng đã thành công."""
+        class FakeLoc:
+            def __init__(self, sel, items=None):
+                self.sel = sel
+                self.items = items or []
+
+            @property
+            def first(self):
+                return self
+
+            def count(self):
+                return 1 if self.sel == "#contact-search-input" else 0
+
+            def is_visible(self):
+                return self.sel == "#contact-search-input" or self.sel.startswith("exact:")
+
+            def all(self):
+                items = self.items() if callable(self.items) else self.items
+                if self.sel.startswith("exact:"):
+                    return [self]
+                if self.sel.startswith(".message-view"):
+                    return items
+                return []
+
+            def evaluate(self, *args, **kwargs):
+                return []
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+            def click(self, **kwargs):
+                return None
+
+            def fill(self, *args, **kwargs):
+                return None
+
+        class SimpleBubble:
+            def __init__(self, uid, text):
+                self.uid = uid
+                self.text = text
+
+            def inner_text(self, **kwargs):
+                return self.text
+
+            def evaluate(self, *args, **kwargs):
+                return ""
+
+            def scroll_into_view_if_needed(self, **kwargs):
+                return None
+
+            def locator(self, sel):
+                return FakeLoc(sel, [])
+
+        b_ok = SimpleBubble("bb_msg_id_1797400000001", "Mã ST100\n🏠 Địa chỉ: Ngõ 10 Cầu Giấy\n💰 Giá 4tr")
+        b_fail = SimpleBubble("bb_msg_id_1797400000002", "Nguyễn Hải Yến\nMã ST274\n🏠 Địa chỉ: Ngõ 37 Dịch Vọng\n💰 Giá 3tr9")
+        b_fail_p2 = SimpleBubble("bb_msg_id_1797400000002", "Mã ST274\n🏠 Địa chỉ: Ngõ 37 Dịch Vọng\n💰 Giá 3tr9")
+        b_missed = SimpleBubble("bb_msg_id_1797400000003", "Mã ST530\n🏠 Địa chỉ: Ngõ 127 Hào Nam\n💰 Giá 5tr")
+
+        pass_counter = {"n": 0}
+
+        class TwoPassPage:
+            def __init__(self):
+                self.keyboard = MagicMock()
+                self.request = MagicMock()
+                self.mouse = MagicMock()
+
+            def goto(self, *args, **kwargs):
+                pass_counter["n"] += 1
+
+            def wait_for_timeout(self, ms):
+                return None
+
+            def _cur_bubbles(self):
+                return [b_ok, b_fail] if pass_counter["n"] == 1 else [b_ok, b_fail_p2, b_missed]
+
+            def evaluate(self, script, arg=None):
+                if isinstance(arg, str) and arg.startswith(".message-view"):
+                    return [
+                        {
+                            "skip": False,
+                            "uid": b.uid,
+                            "scanUid": b.uid,
+                            "dateLabel": "",
+                            "nextDateLabel": "",
+                            "sender": "Nguyễn Hải Yến",
+                            "domTime": "",
+                            "imgSrcs": [],
+                            "rawText": b.text,
+                            "nonQuoteText": b.text,
+                            "hasExpandBtn": False,
+                            "hasMedia": False,
+                            "allImgsReady": True,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                        }
+                        for b in self._cur_bubbles()
+                    ]
+                return None
+
+            def locator(self, sel):
+                if sel.startswith(".message-view"):
+                    return FakeLoc(sel, self._cur_bubbles)
+                return FakeLoc(sel, [])
+
+            def get_by_text(self, text, exact=False):
+                return FakeLoc(f"exact:{text}", self._cur_bubbles())
+
+            def screenshot(self, **kwargs):
+                return None
+
+        page = TwoPassPage()
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        seen_calls = []
+
+        def on_msg(m):
+            seen_calls.append((pass_counter["n"], m.get("cli_msg_id")))
+            # Ở lượt 1, b_fail thất bại để kích hoạt lượt retry
+            if pass_counter["n"] == 1 and m.get("cli_msg_id") == "1797400000002":
+                return False
+            return True
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=set()
+        ), patch(
+            "src.zalo_collector.get_existing_cli_msg_ids", return_value=set()
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=None
+        ), patch.object(ZaloCollector, "_save_message_images", return_value=([], [])):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            collector.scan_group_messages(
+                ["STAR HOMES 3 - NGUỒN HÀNG"],
+                on_message=on_msg,
+            )
+
+        # Lượt 1 gọi ST100 và ST274; Lượt 2 KHÔNG gọi lại ST100, nhưng gọi lại ST274 (dù mất tên người gửi) và thu nhận ST530 bị sót!
+        self.assertEqual(
+            seen_calls,
+            [
+                (1, "1797400000001"),
+                (1, "1797400000002"),
+                (2, "1797400000002"),
+                (2, "1797400000003"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
