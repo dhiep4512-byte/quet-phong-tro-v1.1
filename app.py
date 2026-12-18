@@ -1464,7 +1464,7 @@ if tab4.open is not False:
             """)
 
         st.markdown("#### ✍️ Google Sheets & Google Drive - Studio Biên Tập & Duyệt Bài Đăng (Tab 2)")
-        st.caption("Bảng tính riêng cho Studio (22 cột: ID, Thời Gian, Ngõ, Địa chỉ chữ, Quận/Huyện, Loại phòng, Giá, Diện Tích, Thang máy, Điện (đồng), Nước (đồng), Đơn vị nước, Mạng (đồng), Dịch vụ chung (đồng), Đơn vị dịch vụ chung, Tiền cọc, Số người tối đa, Thú cưng, Xe điện, Gần, Khách nước ngoài, Link Ảnh Drive) và tự động tải ảnh lên Google Drive.")
+        st.caption("Bảng tính riêng cho Studio (23 cột: ID, Thời Gian, Ngõ, Địa chỉ chữ, Quận/Huyện, Loại phòng, Giá, Diện Tích, Thang máy, Điện (đồng), Nước (đồng), Đơn vị nước, Mạng (đồng), Dịch vụ chung (đồng), Đơn vị dịch vụ chung, Tiền cọc, Số người tối đa, Thú cưng, Xe điện, Gần, Khách nước ngoài, [cột 22 trống], Link Ảnh Drive) và tự động tải ảnh lên Google Drive.")
         f_studio_sheets_webhook = st.text_input("Studio Apps Script Webhook URL:", value=config.get("studio_google_sheets_webhook_url", ""), placeholder="https://script.google.com/macros/s/.../exec")
         f_studio_sheets_token = st.text_input("Mã bí mật Webhook Studio:", value=config.get("studio_google_sheets_webhook_token", ""), type="password", help="Dùng cùng một chuỗi ngẫu nhiên dài trong Apps Script của Studio và ô này.")
         f_studio_drive_folder_id = st.text_input("ID Thư mục Google Drive gốc (Tùy chọn):", value=config.get("studio_google_drive_folder_id", ""), placeholder="VD: 1AbCdeFgHiJkLmNoPqRsTuVwXyZ (để trống sẽ tự tạo thư mục AnhPhongTro_Studio)")

@@ -65,6 +65,7 @@ STUDIO_SHEET_COLUMNS = [
     ("Xe điện", "electric_vehicles"),
     ("Gần", "nearby"),
     ("Khách nước ngoài", "foreign_guests"),
+    ("", ""),
     ("Link Ảnh Drive", "drive_link"),
 ]
 STUDIO_SHEET_HEADERS = [header for header, _ in STUDIO_SHEET_COLUMNS]

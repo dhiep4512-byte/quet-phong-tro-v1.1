@@ -223,6 +223,7 @@ class StudioGoogleSheetsTests(unittest.TestCase):
                 "Xe điện",
                 "Gần",
                 "Khách nước ngoài",
+                "",
                 "Link Ảnh Drive",
             ],
         )
@@ -322,6 +323,7 @@ class StudioGoogleSheetsTests(unittest.TestCase):
                 "ĐH Khoa học Tự nhiên",
                 "Có",
                 "",
+                "",
             ],
         )
 
@@ -360,7 +362,7 @@ class StudioGoogleSheetsTests(unittest.TestCase):
         )
         self.assertEqual(
             worksheet.append_row.call_args_list[1].args[0],
-            [7, "", "", "", "Cầu Giấy"] + [""] * 17,
+            [7, "", "", "", "Cầu Giấy"] + [""] * 18,
         )
 
 
