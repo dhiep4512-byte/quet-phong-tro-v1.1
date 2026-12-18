@@ -211,6 +211,12 @@ class StudioGoogleSheetsTests(unittest.TestCase):
                 "Giá",
                 "Diện Tích",
                 "Thang máy",
+                "Điện (đồng)",
+                "Nước (đồng)",
+                "Đơn vị nước",
+                "Mạng (đồng)",
+                "Dịch vụ chung (đồng)",
+                "Đơn vị dịch vụ chung",
                 "Tiền cọc",
                 "Số người tối đa",
                 "Thú cưng",
@@ -262,6 +268,12 @@ class StudioGoogleSheetsTests(unittest.TestCase):
                     "address_detail": "Khương Đình",
                     "room_type": "1N1K",
                     "elevator": "Có",
+                    "electric_fee": 3800,
+                    "water_fee": 30000,
+                    "water_unit": "khối",
+                    "internet_fee": 100000,
+                    "common_service_fee": 150000,
+                    "common_service_unit": "người",
                     "deposit_terms": "1 cọc 1",
                     "max_occupants": "2",
                     "pets": "Không",
@@ -297,6 +309,12 @@ class StudioGoogleSheetsTests(unittest.TestCase):
                 4500000,
                 30,
                 "Có",
+                3800,
+                30000,
+                "khối",
+                100000,
+                150000,
+                "người",
                 "1 cọc 1",
                 "2",
                 "Không",
@@ -342,7 +360,7 @@ class StudioGoogleSheetsTests(unittest.TestCase):
         )
         self.assertEqual(
             worksheet.append_row.call_args_list[1].args[0],
-            [7, "", "", "", "Cầu Giấy"] + [""] * 11,
+            [7, "", "", "", "Cầu Giấy"] + [""] * 17,
         )
 
 
