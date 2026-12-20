@@ -165,6 +165,37 @@ class ProcessSingleMessageTests(unittest.TestCase):
         self.assertTrue(room2["listing_details"].get("is_repost"))
         self.assertEqual(room2["listing_details"].get("repost_note"), "Đăng lại")
 
+    def test_auto_sync_sheets_includes_id_and_created_at(self):
+        ai = MagicMock()
+        ai.extract_room_info.return_value = {
+            "title": "Phòng cho thuê",
+            "price": "4.6 triệu",
+            "area": "25m2",
+            "address": "46 Trần Hữu Tước – Đống Đa",
+            "district": "Đống Đa",
+            "city": "Hà Nội",
+            "listing_details": {"listing_code": "ST273"},
+        }
+        ai.generate_social_posts.return_value = ("FB", "Threads")
+        sheets = MagicMock()
+        sheets.sync_room.return_value = (True, "OK")
+        config = {"google_sheets_webhook_url": "https://example.com/webhook"}
+        services = (config, ai, sheets, MagicMock())
+
+        with patch.object(workflow, "get_services", return_value=services):
+            result = workflow.process_single_message(
+                "46 Trần Hữu Tước – Đống Đa",
+                group_name="STAR HOMES 3",
+                auto_sync_sheets=True,
+            )
+
+        self.assertTrue(result["success"])
+        self.assertTrue(result["sheets_synced"])
+        sheets.sync_room.assert_called_once()
+        synced_payload = sheets.sync_room.call_args[0][0]
+        self.assertEqual(synced_payload["id"], result["room_id"])
+        self.assertTrue(synced_payload.get("created_at"))
+
 
 if __name__ == "__main__":
     unittest.main()

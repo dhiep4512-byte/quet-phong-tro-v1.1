@@ -256,6 +256,12 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
 
     # 5. Đẩy vào Google Sheets
     if auto_sync_sheets and (config.get("google_sheets_webhook_url") or config.get("google_sheets_spreadsheet_id")):
+        saved_room = get_room_by_id(room_id)
+        if saved_room:
+            room_data["id"] = saved_room.get("id", room_id)
+            room_data["created_at"] = saved_room.get("created_at", "")
+        else:
+            room_data["id"] = room_id
         room_data["group_name"] = group_name
         room_data["status"] = "Đã duyệt" if auto_post else "Chờ duyệt"
         synced, msg = sheets.sync_room(room_data)
