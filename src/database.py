@@ -1140,6 +1140,18 @@ def delete_room_local_images(room_id: int, base_dir: Optional[Path] = None) -> i
     finally:
         conn.close()
 
+def delete_room(room_id: int) -> bool:
+    """Xóa một bản ghi phòng khỏi bảng rooms theo id."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
 def update_room(room_id: int, updates: dict):
     if not updates:
         return

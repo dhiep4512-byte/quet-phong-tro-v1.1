@@ -29,6 +29,7 @@ from src.database import (
     save_uploaded_room_images,
     remove_room_image,
     delete_room_local_images,
+    delete_room,
     update_room,
     get_room_by_id,
     init_db,
@@ -1199,7 +1200,7 @@ if tab3.open is not False:
                 for idx, r in enumerate(rooms_to_sync):
                     ok, msg = sheets_service.sync_room(r)
                     if ok:
-                        update_room(r["id"], {"sheets_synced": 1})
+                        delete_room(r["id"])
                         synced_count += 1
                     else:
                         last_err = msg
