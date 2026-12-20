@@ -10,7 +10,6 @@ import config
 import src.database
 import src.local_processor
 import src.google_sheets
-import src.social_publisher
 import src.workflow
 import src.zalo_collector
 
@@ -43,7 +42,7 @@ from src.database import (
     update_scan_session,
     get_scan_sessions,
 )
-from src.workflow import process_single_message, publish_room, get_services, get_studio_sheets_service
+from src.workflow import process_single_message, get_services, get_studio_sheets_service
 from src.google_sheets import (
     APPS_SCRIPT_SAMPLE,
     STUDIO_APPS_SCRIPT_SAMPLE,
@@ -54,7 +53,7 @@ from src.zalo_collector import ZaloCollector
 
 # Thiết lập trang giao diện
 st.set_page_config(
-    page_title="Hệ thống Auto Phòng Trọ: Zalo -> Sheets -> FB/Threads",
+    page_title="Hệ thống Auto Phòng Trọ: Zalo -> Google Sheets",
     page_icon="🏡",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -176,18 +175,6 @@ with st.sidebar:
     else:
         st.markdown("✍️ **Sheets Studio & Drive**: <span class='badge-warn'>Chưa cấu hình</span>", unsafe_allow_html=True)
 
-    # Check Facebook
-    if config.get("facebook_page_id") and config.get("facebook_access_token"):
-        st.markdown("📘 **Facebook Page**: <span class='badge-ok'>Sẵn sàng</span>", unsafe_allow_html=True)
-    else:
-        st.markdown("📘 **Facebook Page**: <span class='badge-warn'>Chưa cấu hình</span>", unsafe_allow_html=True)
-
-    # Check Threads
-    if config.get("threads_user_id") and config.get("threads_access_token"):
-        st.markdown("🧵 **Threads API**: <span class='badge-ok'>Sẵn sàng</span>", unsafe_allow_html=True)
-    else:
-        st.markdown("🧵 **Threads API**: <span class='badge-warn'>Chưa cấu hình</span>", unsafe_allow_html=True)
-
     st.divider()
     st.markdown("#### 📌 Nhóm Zalo Đang Theo Dõi:")
     target_groups = config.get("zalo_target_groups", [])
@@ -199,7 +186,7 @@ with st.sidebar:
 
 # Header chính
 st.markdown('<div class="main-header">🏡 HỆ THỐNG TỰ ĐỘNG HÓA PHÒNG TRỌ</div>', unsafe_allow_html=True)
-st.markdown('<div class="sub-header">Tự động quét tin Zalo ➔ Bóc tách & Chuẩn hóa bằng AI ➔ Đẩy Google Sheets ➔ Viết content hấp dẫn & Đăng Facebook/Threads</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-header">Tự động quét tin Zalo ➔ Bóc tách & Chuẩn hóa bằng AI ➔ Đẩy Google Sheets & Studio</div>', unsafe_allow_html=True)
 
 def _fmt_session_label(s: dict) -> str:
     raw = s.get("label") or s.get("started_at") or ""
@@ -248,7 +235,7 @@ if tab1.open is not False:
     with col3:
         st.metric(label="📊 Đã đồng bộ Sheet", value=stats["sheets_synced"])
     with col4:
-        st.metric(label="🚀 Đã đăng MXH", value=stats["fb_posted"])
+        st.metric(label="🏠 Tổng phòng đã lưu", value=stats["total_rooms"])
 
     st.markdown("---")
 
@@ -394,18 +381,8 @@ if tab1.open is not False:
                 is_duplicate = "đã tồn tại" in result.get("message", "").casefold()
                 is_skipped = result.get("skipped", False)
                 previous_outcome = scan_stats["outcomes"].get(message_key)
-                posting_complete = not config.get("auto_publish", False) or (
-                    (
-                        not config.get("facebook_enabled", True)
-                        or result.get("fb_posted", False)
-                    )
-                    and (
-                        not config.get("threads_enabled", True)
-                        or result.get("threads_posted", False)
-                    )
-                )
                 succeeded = (
-                    result.get("success", False) and posting_complete
+                    result.get("success", False)
                 ) or (
                     is_duplicate and previous_outcome is not False
                 )
@@ -415,14 +392,9 @@ if tab1.open is not False:
                 if succeeded or is_skipped:
                     message.pop("processing_error", None)
                 else:
-                    details = [
-                        result.get("message", ""),
-                        result.get("fb_message", ""),
-                        result.get("threads_message", ""),
-                    ]
-                    message["processing_error"] = " | ".join(
-                        detail for detail in details if detail
-                    ) or "Không xử lý được tin."
+                    message["processing_error"] = (
+                        result.get("message", "") or "Không xử lý được tin."
+                    )
                 scan_status.update(
                     label=(
                         f"Đã quét {scan_stats['scanned']} tin; "
@@ -597,7 +569,7 @@ if tab1.open is not False:
 
     with c_right:
         st.subheader("📥 Thử Nghiệm Nhanh Bằng Dán Tin Nhắn")
-        st.write("Dán nội dung tin Zalo/Facebook để kiểm tra khả năng bóc tách và tạo caption theo mẫu:")
+        st.write("Dán nội dung tin nhắn để kiểm tra khả năng bóc tách dữ liệu phòng:")
         
         sample_placeholder = """CHO THUÊ PHÒNG TRỌ BAN CÔNG FULL NỘI THẤT Q10
 Địa chỉ: 284 Tô Hiến Thành, P14, Q10
@@ -609,13 +581,9 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         raw_input = st.text_area("Nội dung tin nhắn Zalo gốc:", value=sample_placeholder, height=180)
         group_input = st.text_input("Tên nhóm Zalo:", value="Nhóm Tìm Phòng Trọ Quận 10")
         
-        col_test_1, col_test_2 = st.columns(2)
-        with col_test_1:
-            auto_sheet_check = st.checkbox("Tự động đẩy vào Google Sheets", value=True)
-        with col_test_2:
-            auto_post_check = st.checkbox("Tự động đăng FB/Threads ngay", value=False)
+        auto_sheet_check = st.checkbox("Tự động đẩy vào Google Sheets", value=True)
 
-        if st.button("🚀 Xử Lý & Sinh Bài Viết Ngay", type="primary"):
+        if st.button("🚀 Xử Lý & Sinh Dữ Liệu Ngay", type="primary"):
             if not raw_input.strip():
                 st.warning("Vui lòng dán nội dung tin nhắn.")
             else:
@@ -625,7 +593,7 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
                         group_name=group_input,
                         sender="Thủ công",
                         auto_sync_sheets=auto_sheet_check,
-                        auto_post=auto_post_check
+                        auto_post=False
                     )
                     if res.get("success"):
                         st.success("🎉 Xử lý thành công! Phòng đã được lưu vào cơ sở dữ liệu.")
@@ -633,11 +601,11 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
                     else:
                         st.warning(res.get("message", "Không thể xử lý tin nhắn."))
 
-# ----------------- TAB 2: STUDIO DUYỆT & ĐĂNG BÀI -----------------
+# ----------------- TAB 2: STUDIO DUYỆT & GOOGLE SHEETS -----------------
 if tab2.open is not False:
   with tab2:
-    st.subheader("✍️ Studio Biên Tập & Duyệt Bài Đăng (Facebook & Threads)")
-    st.write("Xem lại bài viết theo mẫu cục bộ, chỉnh sửa câu chữ nếu cần và bấm đăng chỉ với 1 click.")
+    st.subheader("✍️ Studio Biên Tập & Google Sheets Studio")
+    st.write("Xem lại thông tin phòng chuẩn hóa, quản lý ảnh và đẩy dữ liệu lên Google Sheets Studio & Google Drive.")
 
     filter_choices = ["Tất cả", "Chờ duyệt / Bản nháp (draft)", "Đã đăng (posted)"]
     saved_filter = st.session_state.get("_saved_studio_filter_status", filter_choices[0])
@@ -1038,8 +1006,8 @@ if tab2.open is not False:
 
                 st.markdown("---")
 
-                # 2. Khu vực 3 cột: Thông tin phòng | Bài đăng Facebook | Bài đăng Threads
-                col_info, col_fb, col_th = st.columns([1, 1.2, 1.2])
+                # 2. Khu vực 2 cột: Thông tin phòng | Google Sheets Studio & Drive
+                col_info, col_studio = st.columns([1.2, 1])
 
                 with col_info:
                     st.markdown("#### 📋 Thông Tin Chuẩn Hóa")
@@ -1080,95 +1048,14 @@ if tab2.open is not False:
                         for label, value in detail_rows:
                             st.caption(f"{label}: {value}")
 
-                fb_key = f"fb_cap_{r['id']}"
-                threads_key = f"th_cap_{r['id']}"
-                fb_baseline_key = f"{fb_key}_saved"
-                threads_baseline_key = f"{threads_key}_saved"
-                stored_fb = r.get("fb_caption", "")
-                stored_threads = r.get("threads_caption", "")
-                area = r.get("area", "")
-                phone = r.get("contact_phone", "")
-                fb_caption = stored_fb
-                threads_caption = stored_threads
-                if not src.local_processor.has_area_value(area):
-                    fb_caption, threads_caption = src.local_processor.omit_area_lines(
-                        fb_caption, threads_caption
-                    )
-                fb_caption, threads_caption = src.local_processor.sync_contact_lines(
-                    fb_caption, threads_caption, phone
-                )
-                if (
-                    fb_caption != stored_fb
-                    or threads_caption != stored_threads
-                ):
-                    update_room(r["id"], {
-                        "fb_caption": fb_caption,
-                        "threads_caption": threads_caption,
-                    })
-
-                fb_state = st.session_state.get(fb_key, fb_caption)
-                threads_state = st.session_state.get(threads_key, threads_caption)
-                previous_fb = st.session_state.get(fb_baseline_key)
-                previous_threads = st.session_state.get(threads_baseline_key)
-                if (
-                    previous_fb is not None
-                    and previous_fb != fb_caption
-                    and fb_state == previous_fb
-                ) or (not fb_state and fb_caption):
-                    fb_state = fb_caption
-                if (
-                    previous_threads is not None
-                    and previous_threads != threads_caption
-                    and threads_state == previous_threads
-                ) or (not threads_state and threads_caption):
-                    threads_state = threads_caption
-                if not src.local_processor.has_area_value(area):
-                    fb_state, threads_state = src.local_processor.omit_area_lines(
-                        fb_state, threads_state
-                    )
-                fb_state, threads_state = src.local_processor.sync_contact_lines(
-                    fb_state, threads_state, phone
-                )
-                if fb_key not in st.session_state or st.session_state[fb_key] != fb_state:
-                    st.session_state[fb_key] = fb_state
-                if (
-                    threads_key not in st.session_state
-                    or st.session_state[threads_key] != threads_state
-                ):
-                    st.session_state[threads_key] = threads_state
-                st.session_state[fb_baseline_key] = fb_caption
-                st.session_state[threads_baseline_key] = threads_caption
-                fb_caption = fb_state
-                threads_caption = threads_state
-
-                with col_fb:
-                    st.markdown("#### 📘 Bài Đăng Facebook")
-                    edited_fb = st.text_area("Caption Facebook:", height=220, key=fb_key)
-
-                with col_th:
-                    st.markdown("#### 🧵 Bài Đăng Threads")
-                    edited_th = st.text_area("Caption Threads:", height=220, key=threads_key)
+                with col_studio:
+                    st.markdown("#### 📊 Google Sheets Studio & Drive")
                     st.markdown(f"**Google Sheets Studio:** {'✅ Đã đẩy' if r.get('studio_sheets_synced') else '❌ Chưa đẩy'}")
                     if r.get("studio_drive_link"):
                         st.markdown(f"**Ảnh Google Drive:** [Mở thư mục ảnh]({r['studio_drive_link']})")
-                    st.markdown(f"**Facebook:** {'✅ Đã đăng' if r.get('fb_posted') else '❌ Chưa đăng'}")
-                    st.markdown(f"**Threads:** {'✅ Đã đăng' if r.get('threads_posted') else '❌ Chưa đăng'}")
-
-                    if st.button("✨ Áp dụng mẫu bài viết mới", key=f"template_{r['id']}"):
-                        processor = src.local_processor.LocalProcessor()
-                        extracted_info = processor.extract_room_info(r.get("original_text", ""))
-                        fb_caption, threads_caption = processor.generate_social_posts(
-                            extracted_info,
-                            custom_phone=config.get("contact_phone_override", ""),
-                        )
-                        update_room(r["id"], {
-                            "fb_caption": fb_caption,
-                            "threads_caption": threads_caption,
-                        })
-                        st.rerun()
 
                     # Nút đồng bộ Sheet Studio & Google Drive riêng cho phòng này
-                    if st.button("📊 Đẩy vào Sheets Studio & Drive", key=f"sync_sheet_{r['id']}"):
+                    if st.button("📊 Đẩy vào Sheets Studio & Drive", key=f"sync_sheet_{r['id']}", type="primary"):
                         studio_sheets = get_studio_sheets_service()
                         with st.spinner("Đang tải ảnh lên Google Drive và đẩy dữ liệu lên Google Sheets Studio..."):
                             ok, msg, drive_link = studio_sheets.sync_studio_room(r)
@@ -1185,35 +1072,6 @@ if tab2.open is not False:
                             st.rerun()
                         else:
                             st.error(msg)
-
-                # Các nút thao tác
-                btn_c1, btn_c2, btn_c3 = st.columns([1, 1, 2])
-                with btn_c1:
-                    if st.button("💾 Lưu Sửa Đổi", key=f"save_{r['id']}"):
-                        update_room(r['id'], {
-                            "fb_caption": edited_fb,
-                            "threads_caption": edited_th
-                        })
-                        st.success("Đã lưu nội dung sửa đổi!")
-
-                with btn_c2:
-                    if st.button("🚀 Đăng Lên Cả FB & Threads", type="primary", key=f"pub_{r['id']}"):
-                        # Cập nhật nội dung trước khi publish
-                        update_room(r['id'], {
-                            "fb_caption": edited_fb,
-                            "threads_caption": edited_th
-                        })
-                        with st.spinner("Đang đăng bài..."):
-                            res = publish_room(r['id'], post_fb=True, post_threads=True)
-                            if res["success"]:
-                                st.success("🎉 Đăng thành công!")
-                                if res["fb_posted"]:
-                                    st.write(f"📘 Facebook: {res['fb_post_id']}")
-                                if res["threads_posted"]:
-                                    st.write(f"🧵 Threads: {res['threads_post_id']}")
-                                st.rerun()
-                            else:
-                                st.error(f"Đăng bài thất bại: FB ({res['fb_message']}) | Threads ({res['threads_message']})")
 
 # ----------------- TAB 3: DỮ LIỆU PHÒNG TRỌ -----------------
 @st.cache_data(ttl=20)
@@ -1285,8 +1143,6 @@ def get_cached_table_data(limit: int = 100, scan_session_id: int = None) -> list
             row["Tiêu Đề"] = "Cho thuê phòng trọ"
         row["SĐT"] = rm.get("contact_phone", "")
         row["Đã Sheet"] = "✅" if rm.get("sheets_synced") else "❌"
-        row["Đã FB"] = "✅" if rm.get("fb_posted") else "❌"
-        row["Đã Threads"] = "✅" if rm.get("threads_posted") else "❌"
         table_data.append(row)
     return table_data
 
@@ -1478,27 +1334,12 @@ if tab4.open is not False:
             3. Nhấn **Triển khai** (Deploy) ➔ **Tùy chọn triển khai mới** (New deployment) ➔ **Ứng dụng web** (Web app), cấp quyền truy cập Google Sheets & Google Drive khi được hỏi, chọn **Bất kỳ ai** (Anyone), rồi dán URL vào ô **Studio Apps Script Webhook URL**.
             """)
 
-        st.markdown("### 3. 📱 Cấu Hình Đăng Bài Tự Động (Facebook & Threads)")
-        col_fb_cfg, col_th_cfg = st.columns(2)
-        with col_fb_cfg:
-            st.markdown("#### 📘 Facebook Fanpage (Meta Graph API)")
-            f_fb_enabled = st.checkbox("Bật đăng bài Facebook", value=config.get("facebook_enabled", True))
-            f_fb_page_id = st.text_input("Facebook Page ID:", value=config.get("facebook_page_id", ""))
-            f_fb_token = st.text_input("Page Access Token:", value=config.get("facebook_access_token", ""), type="password")
-
-        with col_th_cfg:
-            st.markdown("#### 🧵 Threads API")
-            f_th_enabled = st.checkbox("Bật đăng bài Threads", value=config.get("threads_enabled", True))
-            f_th_uid = st.text_input("Threads User ID:", value=config.get("threads_user_id", ""))
-            f_th_token = st.text_input("Threads Access Token:", value=config.get("threads_access_token", ""), type="password")
-
-        st.markdown("### 4. 👥 Cấu Hình Nhóm Zalo & Bài Đăng")
+        st.markdown("### 3. 👥 Cấu Hình Nhóm Zalo")
         f_phone_override = st.text_input("SĐT Liên Hệ Thay Thế (Tùy chọn):", value=config.get("contact_phone_override", ""), placeholder="VD: 0988888888 (Nếu muốn thay SĐT người đăng gốc bằng SĐT của bạn)")
         
         groups_text = "\n".join(config.get("zalo_target_groups", []))
         f_groups = st.text_area("Danh sách tên các nhóm Zalo cần quét (Mỗi dòng một nhóm):", value=groups_text, height=120)
         
-        f_auto_pub = st.checkbox("⚡ Chế độ Auto-pilot: Tự động đăng MXH ngay khi quét xong mà không cần duyệt thủ công", value=config.get("auto_publish", False))
         f_headless = st.checkbox("Chạy ngầm trình duyệt Zalo (Headless)", value=config.get("zalo_headless", False))
 
         submitted = st.form_submit_button("💾 Lưu Cài Đặt", type="primary")
@@ -1511,15 +1352,9 @@ if tab4.open is not False:
                 "studio_google_sheets_webhook_url": f_studio_sheets_webhook.strip(),
                 "studio_google_sheets_webhook_token": f_studio_sheets_token.strip(),
                 "studio_google_drive_folder_id": _normalize_drive_folder_id(f_studio_drive_folder_id),
-                "facebook_enabled": f_fb_enabled,
-                "facebook_page_id": f_fb_page_id.strip(),
-                "facebook_access_token": f_fb_token.strip(),
-                "threads_enabled": f_th_enabled,
-                "threads_user_id": f_th_uid.strip(),
-                "threads_access_token": f_th_token.strip(),
                 "contact_phone_override": f_phone_override.strip(),
                 "zalo_target_groups": new_groups,
-                "auto_publish": f_auto_pub,
+                "auto_publish": False,
                 "zalo_headless": f_headless
             }
             if save_config(updated_config):

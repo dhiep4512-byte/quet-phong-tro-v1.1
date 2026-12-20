@@ -2860,7 +2860,6 @@ class BugfixRegressionTests(unittest.TestCase):
         has_lazy_tabs = False
         has_full_rooms_loop = False
         has_lazy_room_expander = False
-        caption_text_areas_without_default_value = 0
 
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == "_ensure_streamlit_ws_queue_capacity":
@@ -2891,20 +2890,11 @@ class BugfixRegressionTests(unittest.TestCase):
                         and "studio_room_exp_" in ast.unparse(kw_map["key"])
                     ):
                         has_lazy_room_expander = True
-                elif node.func.attr == "text_area":
-                    if "key" in kw_map and ast.unparse(kw_map["key"]) in {"fb_key", "threads_key"}:
-                        self.assertNotIn(
-                            "value",
-                            kw_map,
-                            "st.text_area với key fb_key/threads_key không được truyền thêm value= gây cảnh báo Session State API",
-                        )
-                        caption_text_areas_without_default_value += 1
 
         self.assertTrue(has_ws_queue_helper)
         self.assertTrue(has_lazy_tabs)
         self.assertTrue(has_full_rooms_loop)
         self.assertTrue(has_lazy_room_expander)
-        self.assertEqual(caption_text_areas_without_default_value, 2)
 
     def test_strip_reaction_tokens_returns_cleaned_text(self):
         from src.zalo_pairing import _strip_reaction_tokens
