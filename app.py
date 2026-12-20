@@ -350,7 +350,7 @@ if tab1.open is not False:
                         if defer_images_until_scan_complete
                         else message.get("images", [])
                     ),
-                    auto_sync_sheets=True,
+                    auto_sync_sheets=False,
                     auto_post=config.get("auto_publish", False),
                     scan_session_id=current_scan_session_id,
                     cli_msg_id=message.get("cli_msg_id", ""),
