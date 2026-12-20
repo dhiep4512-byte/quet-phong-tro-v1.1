@@ -30,6 +30,7 @@ from src.database import (
     remove_room_image,
     delete_room_local_images,
     delete_room,
+    delete_all_rooms,
     update_room,
     get_room_by_id,
     init_db,
@@ -1200,7 +1201,7 @@ if tab3.open is not False:
                 for idx, r in enumerate(rooms_to_sync):
                     ok, msg = sheets_service.sync_room(r)
                     if ok:
-                        delete_room(r["id"])
+                        update_room(r["id"], {"sheets_synced": 1})
                         synced_count += 1
                     else:
                         last_err = msg
@@ -1212,6 +1213,11 @@ if tab3.open is not False:
                     st.warning(f"Đã đẩy {synced_count}/{total_sync} phòng. Lỗi gần nhất: {last_err}")
                 else:
                     st.error(f"Đẩy thất bại: {last_err}")
+        if st.button("🗑️ Xóa bảng phòng", key="btn_clear_rooms_tab3"):
+            deleted_count = delete_all_rooms()
+            get_cached_table_data.clear()
+            st.success(f"Đã xóa {deleted_count} phòng khỏi bảng dữ liệu.")
+            st.rerun()
 
     table_data = get_cached_table_data(limit=100000, scan_session_id=t3_selected_session_id)
     if table_data:

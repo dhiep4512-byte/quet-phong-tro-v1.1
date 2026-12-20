@@ -1152,6 +1152,18 @@ def delete_room(room_id: int) -> bool:
         conn.close()
 
 
+def delete_all_rooms() -> int:
+    """Xóa toàn bộ bản ghi trong bảng rooms (giữ nguyên sqlite_sequence và raw_messages)."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM rooms")
+        conn.commit()
+        return cursor.rowcount
+    finally:
+        conn.close()
+
+
 def update_room(room_id: int, updates: dict):
     if not updates:
         return
