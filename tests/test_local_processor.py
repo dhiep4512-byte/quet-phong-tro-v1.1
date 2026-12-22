@@ -764,6 +764,24 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         res = self.processor.extract_room_info("Phòng 301 - 4tr5, có cho để xe điện")
         self.assertEqual(res["listing_details"]["electric_vehicles"], "Có")
 
+    def test_multi_price_without_bullets_and_motorbike_limit(self):
+        msg = (
+            "Mã ST1061\n"
+            "Địa chỉ: Số 157 Bằng B, Hoàng Mai, Hà Nội.\n"
+            "Thời gian nhận phòng: Từ 1/1/2027.\n"
+            "Giá :\n"
+            "Gác xép : 3tr6 trục 04 từ tầng 2-6\n"
+            "Studio :\n"
+            "3tr8 từ tầng 2-6 trục 03,05\n"
+            "3tr9 cửa sổ to trục 01,02 tầng 3,4,5\n"
+            "Gửi xe: Giới hạn 3 xe, có nhận xe điện (150k/xe).\n"
+            "Tối đa 3 người, 3 xe."
+        )
+        res = self.processor.extract_room_info(msg)
+        self.assertEqual(res["listing_details"]["fix_price"], "3600000 - 3900000")
+        self.assertEqual(res["listing_details"]["motorbike_limit"], "3 xe")
+        self.assertEqual(res["listing_details"]["electric_vehicles"], "Có (150k/xe)")
+
 
 if __name__ == "__main__":
     unittest.main()

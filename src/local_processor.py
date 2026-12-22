@@ -1368,6 +1368,17 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
                         val = whole * 1000000
                     multi_prices.append(val)
         distinct_prices = sorted(set(multi_prices))
+        if len(distinct_prices) < 2:
+            all_tr_prices = []
+            for m_tr in re.finditer(r"\b(\d+)\s*tr\s*(\d+)?\b", raw_text, re.IGNORECASE):
+                whole = int(m_tr.group(1))
+                frac = m_tr.group(2)
+                if frac:
+                    val = int(Decimal(f"{whole}.{frac}") * 1000000)
+                else:
+                    val = whole * 1000000
+                all_tr_prices.append(val)
+            distinct_prices = sorted(set(all_tr_prices))
         if len(distinct_prices) >= 2:
             fix_price = f"{distinct_prices[0]} - {distinct_prices[-1]}"
         else:
@@ -1395,7 +1406,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         re.IGNORECASE,
     )
     motorbike_limit = re.search(
-        r"\b(\d+\s*xe\s*(?:máy|mấy))\b",
+        r"\b(\d+\s*xe\s*(?:máy|mấy))\b|(?:giới hạn|tối đa)[^\n.;]{0,25}?\b(\d+\s*xe(?:\s*(?:máy|mấy))?)\b",
         raw_text,
         re.IGNORECASE,
     )
@@ -1491,7 +1502,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         "washing_machine_fee": washing_fee,
         "washing_machine_type": "/".join(washing_types),
         "parking_fee": _amount_to_vnd(parking.group(1)) if parking else "",
-        "motorbike_limit": re.sub(r"\s+", " ", motorbike_limit.group(1).strip()) if motorbike_limit else "",
+        "motorbike_limit": re.sub(r"\s+", " ", (motorbike_limit.group(1) or motorbike_limit.group(2)).strip()) if motorbike_limit else "",
         "deposit_terms": deposit_terms,
         "max_occupants": (
             int(max_people.group(1))
