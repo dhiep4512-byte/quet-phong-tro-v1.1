@@ -31,6 +31,7 @@ LISTING_DETAIL_LABELS = {
     "max_occupants": "Số người tối đa",
     "pets": "Thú cưng",
     "electric_vehicles": "Xe điện",
+    "pccc": "PCCC",
     "nearby": "Gần",
     "foreign_guests": "Khách nước ngoài",
 }
@@ -1387,6 +1388,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         normalized,
     )
     electric_vehicle = _extract_electric_vehicle_rule(raw_text)
+    pccc = "pccc" if re.search(r"\bpccc\b", normalized) else ""
     foreign_negative = re.search(
         r"\b(?:khong|ko)\s*(?:cho|nhan|cho phep)[^\n,.;]{0,25}?(?:(?:khach|nguoi)\s*)?nuoc ngoai",
         normalized,
@@ -1465,6 +1467,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         ),
         "pets": "Không" if pet_negative else ("Có" if pet_positive else ""),
         "electric_vehicles": electric_vehicle,
+        "pccc": pccc,
         "nearby": nearby,
         "foreign_guests": "Không nhận" if foreign_negative else ("Có" if foreign_positive else ""),
     }

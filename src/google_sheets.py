@@ -39,6 +39,7 @@ SHEET_COLUMNS = [
     ("Số người tối đa", "max_occupants"),
     ("Thú cưng", "pets"),
     ("Xe điện", "electric_vehicles"),
+    ("PCCC", "pccc"),
     ("Gần", "nearby"),
     ("Khách nước ngoài", "foreign_guests"),
 ]
@@ -64,6 +65,7 @@ STUDIO_SHEET_COLUMNS = [
     ("Số người tối đa", "max_occupants"),
     ("Thú cưng", "pets"),
     ("Xe điện", "electric_vehicles"),
+    ("PCCC", "pccc"),
     ("Gần", "nearby"),
     ("Khách nước ngoài", "foreign_guests"),
     ("", ""),

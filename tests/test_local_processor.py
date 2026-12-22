@@ -732,6 +732,13 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         res_empty = self.processor.extract_room_info("Phòng 303 - 4tr5, điện 4k")
         self.assertEqual(res_empty["listing_details"]["motorbike_limit"], "")
 
+    def test_pccc(self):
+        res = self.processor.extract_room_info("Phòng 301 - 4tr5, có PCCC đầy đủ, khóa vân tay")
+        self.assertEqual(res["listing_details"]["pccc"], "pccc")
+
+        res_empty = self.processor.extract_room_info("Phòng 302 - 4tr5, điện 4k")
+        self.assertEqual(res_empty["listing_details"]["pccc"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
