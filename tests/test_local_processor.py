@@ -718,6 +718,10 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(res_gp["listing_details"]["electric_fee"], 3800)
         self.assertEqual(res_gp["listing_details"]["internet_fee"], 100000)
 
+    def test_max_occupants_gioi_han(self):
+        res = self.processor.extract_room_info("Phòng 301 - 4tr5 (giới hạn 4 người)")
+        self.assertEqual(res["listing_details"]["max_occupants"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

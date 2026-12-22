@@ -1368,7 +1368,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         deposit_terms = f"{deposit.group(1)} cọc {deposit.group(2)}"
     else:
         deposit_terms = _extract_deposit(raw_text)
-    max_people = re.search(r"tối đa\s*(\d+)\s*người", raw_text, re.IGNORECASE)
+    max_people = re.search(r"(?:tối đa|giới hạn)\s*(\d+)\s*người", raw_text, re.IGNORECASE)
     pet_negative = re.search(
         r"\b(?:khong|ko)\s+(?:nhan|cho|duoc|nuoi)[^\n,.;]{0,25}?"
         r"(?:pet|thu cung|cho|meo)|(?:pet|thu cung|cho|meo)\s*:\s*(?:khong|ko|cam|no)\b|"
