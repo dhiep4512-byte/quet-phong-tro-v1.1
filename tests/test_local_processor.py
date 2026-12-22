@@ -739,6 +739,10 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         res_empty = self.processor.extract_room_info("Phòng 302 - 4tr5, điện 4k")
         self.assertEqual(res_empty["listing_details"]["pccc"], "")
 
+    def test_available_date_standalone(self):
+        res = self.processor.extract_room_info("Phòng 301 - 4tr5, 30/12 vào ở")
+        self.assertRegex(res["listing_details"]["available_date"], r"^\d{4}-12-30$")
+
 
 if __name__ == "__main__":
     unittest.main()

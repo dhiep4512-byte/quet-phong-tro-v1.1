@@ -1183,6 +1183,7 @@ def _extract_available_date(raw_text: str) -> str:
     match = (
         re.search(r"ngày vào\s*:?\s*(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", raw_text, re.IGNORECASE)
         or re.search(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\s*trống", raw_text, re.IGNORECASE)
+        or re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", raw_text)
     )
     if not match:
         return ""
