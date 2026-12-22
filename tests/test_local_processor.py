@@ -743,6 +743,18 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         res = self.processor.extract_room_info("Phòng 301 - 4tr5, 30/12 vào ở")
         self.assertRegex(res["listing_details"]["available_date"], r"^\d{4}-12-30$")
 
+    def test_multi_room_and_multi_price(self):
+        text = (
+            "Mã Q25\n"
+            "Địa chỉ: ngách 37/16, Ngõ 205 Xuân Đỉnh\n"
+            "Giá:\n"
+            "― 5tr2: P201 (35m2)\n"
+            "― 4tr3: P203 (28m2)\n"
+        )
+        res = self.processor.extract_room_info(text)
+        self.assertEqual(res["listing_details"]["vacant_rooms"], "P201, P203")
+        self.assertEqual(res["listing_details"]["fix_price"], "4300000 - 5200000")
+
 
 if __name__ == "__main__":
     unittest.main()

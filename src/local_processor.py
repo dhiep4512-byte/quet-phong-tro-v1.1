@@ -1233,6 +1233,11 @@ def extract_vacant_rooms(raw_text: str) -> str:
         if codes:
             return ", ".join(dict.fromkeys(code.upper() for code in codes))
 
+    # Fallback: tìm các mã phòng dạng P201, P203 trong tin
+    p_codes = re.findall(r"(?<!\w)p\d{3}(?!\w)", raw_text, re.IGNORECASE)
+    if p_codes:
+        return ", ".join(dict.fromkeys(code.upper() for code in p_codes))
+
     vacant_codes = re.findall(
         r"^\s*(?:👉\s*)?(p?\d{3})\b",
         raw_text,
@@ -1339,15 +1344,31 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
 
     fix_price = _extract_amount_after("fix", raw_text)
     if not fix_price:
-        extracted_price = _extract_price(raw_text)
-        if extracted_price:
-            match_million = re.search(r"(\d+(?:\.\d+)?)\s*triệu", extracted_price)
-            if match_million:
-                fix_price = int(Decimal(match_million.group(1)) * 1000000)
-            else:
-                num_only = re.sub(r"[^\d]", "", extracted_price)
-                if num_only:
-                    fix_price = int(num_only)
+        multi_prices = []
+        for line in raw_text.splitlines():
+            if re.match(r"^\s*[―\-•\*\+]\s*", line):
+                m_tr = re.search(r"(\d+)\s*tr\s*(\d+)?", line, re.IGNORECASE)
+                if m_tr:
+                    whole = int(m_tr.group(1))
+                    frac = m_tr.group(2)
+                    if frac:
+                        val = int(Decimal(f"{whole}.{frac}") * 1000000)
+                    else:
+                        val = whole * 1000000
+                    multi_prices.append(val)
+        distinct_prices = sorted(set(multi_prices))
+        if len(distinct_prices) >= 2:
+            fix_price = f"{distinct_prices[0]} - {distinct_prices[-1]}"
+        else:
+            extracted_price = _extract_price(raw_text)
+            if extracted_price:
+                match_million = re.search(r"(\d+(?:\.\d+)?)\s*triệu", extracted_price)
+                if match_million:
+                    fix_price = int(Decimal(match_million.group(1)) * 1000000)
+                else:
+                    num_only = re.sub(r"[^\d]", "", extracted_price)
+                    if num_only:
+                        fix_price = int(num_only)
 
     electric_fee, _ = _extract_fee(r"điện(?!\s*chung)", raw_text)
     water_fee, water_unit = _extract_fee("nước", raw_text)
