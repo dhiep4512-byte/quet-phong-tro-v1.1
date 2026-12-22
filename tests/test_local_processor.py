@@ -756,6 +756,10 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(res["listing_details"]["vacant_rooms"], "P201, P203")
         self.assertEqual(res["listing_details"]["fix_price"], "4300000 - 5200000")
 
+    def test_electric_vehicle_fee_without_colon(self):
+        res = self.processor.extract_room_info("Phòng 301 - 4tr5, xe điện 150k/xe")
+        self.assertEqual(res["listing_details"]["electric_vehicles"], "Có (150k/xe)")
+
 
 if __name__ == "__main__":
     unittest.main()
