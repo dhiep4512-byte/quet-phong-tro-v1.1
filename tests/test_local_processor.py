@@ -760,6 +760,10 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         res = self.processor.extract_room_info("Phòng 301 - 4tr5, xe điện 150k/xe")
         self.assertEqual(res["listing_details"]["electric_vehicles"], "Có (150k/xe)")
 
+    def test_electric_vehicle_allow_parking(self):
+        res = self.processor.extract_room_info("Phòng 301 - 4tr5, có cho để xe điện")
+        self.assertEqual(res["listing_details"]["electric_vehicles"], "Có")
+
 
 if __name__ == "__main__":
     unittest.main()

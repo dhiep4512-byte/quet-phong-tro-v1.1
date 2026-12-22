@@ -1279,6 +1279,10 @@ def _extract_electric_vehicle_rule(raw_text: str) -> str:
                 r"\bxe dien\s+\d+(?:[.,]\d+)?\s*(?:k|nghin|ngan|d|dong)\b",
                 normalized_line,
             )
+            or re.search(
+                r"\b(?:co|cho)\s+(?:cho\s+)?de\s+xe dien\b",
+                normalized_line,
+            )
         )
         if accepts_vehicle:
             positive_lines.append(normalized_line)
