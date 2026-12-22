@@ -652,16 +652,19 @@ def _extract_price(raw_text: str) -> str:
 
 def _extract_area(raw_text: str) -> str:
     normalized = _normalize(raw_text).replace("²", "2")
-    match = re.search(
+    matches = re.finditer(
         r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:m\s*2|met vuong)\b",
         normalized,
     )
-    if not match:
+    areas = []
+    for match in matches:
+        value = match.group(1).replace(",", ".")
+        if value.endswith(".0"):
+            value = value[:-2]
+        areas.append(f"{value}m2")
+    if not areas:
         return ""
-    value = match.group(1).replace(",", ".")
-    if value.endswith(".0"):
-        value = value[:-2]
-    return f"{value}m2"
+    return ", ".join(dict.fromkeys(areas))
 
 
 def _extract_phone(raw_text: str) -> str:

@@ -752,6 +752,7 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
             "― 4tr3: P203 (28m2)\n"
         )
         res = self.processor.extract_room_info(text)
+        self.assertEqual(res["area"], "35m2, 28m2")
         self.assertEqual(res["listing_details"]["vacant_rooms"], "P201, P203")
         self.assertEqual(res["listing_details"]["fix_price"], "4300000 - 5200000")
 
