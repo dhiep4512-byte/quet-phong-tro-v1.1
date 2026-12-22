@@ -37,6 +37,7 @@ DEFAULT_CONFIG = {
         "Phòng trọ Bình Thạnh giá rẻ"
     ],
     "zalo_preceding_image_groups": [],
+    "zalo_hd_images": True,
     "max_images_per_room": 12,
     "scrape_interval_minutes": 15,
     "auto_publish": False, # If False, requires human approval in Dashboard

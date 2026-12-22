@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Any, Callable, Optional
 
+from config import load_config
 from src.local_processor import (
     is_group_invite_message,
     is_ignorable_message,
@@ -469,6 +470,285 @@ class ZaloCollector:
             include_context=include_context,
         )
 
+    def _capture_viewer_hd_images(
+        self,
+        page,
+        v_bubble,
+        group_name: str,
+        v_text: str,
+        expected_count: int,
+        video_count: int,
+        max_room_imgs: int,
+        viewer_seen_img_hashes: set,
+        own_bubble_hashes: Optional[set] = None,
+        top_anchor_info: Optional[Dict[str, Any]] = None,
+    ) -> tuple:
+        """Mở Photo Viewer của Zalo Web để tải ảnh HD gốc thay vì thumbnail nén trong khung chat."""
+        hd_images = []
+        hd_errors = []
+        if v_bubble is None:
+            return hd_images, hd_errors
+        try:
+            media_imgs_loc = v_bubble.locator(
+                ".album__item img, .photo-item img, .picture-item img, "
+                ".chat-image img, div.picture img, [data-component='photo'] img, img.zimg-el"
+            )
+            if media_imgs_loc.count() > 0:
+                first_img = media_imgs_loc.first
+            else:
+                first_img = v_bubble.locator("img").first
+            if first_img.count() == 0:
+                return hd_images, hd_errors
+        except Exception:
+            return hd_images, hd_errors
+
+        own_hashes = set(own_bubble_hashes or ())
+        target_items = min(max_room_imgs, max(1, int(expected_count or 1)))
+        extra_videos = max(0, int(video_count or 0))
+        slide_limit = target_items + extra_videos
+        existing_hd_paths = set()
+        seen_main_srcs = set()
+        unchanged_steps = 0
+        last_main_src = None
+        last_main_id = None
+        skipped_videos = 0
+        traversed_items = 0
+        viewer_opened = False
+
+        try:
+            try:
+                if hasattr(first_img, "scroll_into_view_if_needed"):
+                    first_img.scroll_into_view_if_needed(timeout=1000)
+            except Exception:
+                pass
+            first_img.click(timeout=1500)
+            viewer_opened = True
+            page.wait_for_selector(
+                ".imageShowMainImage img, .photo-player-container__photo img, "
+                "img[id$='-IMAGE_VIEWER'], .imageShow, .photo-viewer, "
+                "[class*='image-viewer'], .image-show",
+                timeout=2000,
+            )
+            self._wait_page_ms(page, 250)
+            viewer_root = page.locator(
+                ".photo-player-container__photo, .imageShow, .imageShowMainImage, "
+                ".photo-viewer, [class*='image-viewer'], .image-show"
+            ).first
+            if viewer_root.count() == 0:
+                return hd_images, hd_errors
+
+            for _slide_idx in range(slide_limit):
+                if len(hd_images) >= target_items or traversed_items >= slide_limit:
+                    break
+                cur_main_src = ""
+                cur_main_id = ""
+                cur_nat_w = 0
+                cur_nat_h = 0
+                thumb_urls = set()
+                slide_has_video = False
+                upgrade_waited = False
+                poll_deadline = time.time() + 1.5
+                while True:
+                    cur_complete = False
+                    try:
+                        vr_info = viewer_root.evaluate(
+                            """(vr) => {
+                                const isPlaceholder = (u) => !u || u.startsWith('data:image/svg') || u.includes('R0lGODlhAQAB');
+                                const imgs = Array.from(vr.querySelectorAll('img'));
+                                const thumbs = [];
+                                const candidates = [];
+                                for (const im of imgs) {
+                                    const s = (im.currentSrc || im.getAttribute('src') || '').trim();
+                                    if (isPlaceholder(s)) continue;
+                                    if (im.closest('[class*="thumb"]')) {
+                                        thumbs.push(s);
+                                        continue;
+                                    }
+                                    candidates.push({ im, s });
+                                }
+                                let chosen = null;
+                                for (const c of candidates) {
+                                    if (c.im.id && c.im.id.endsWith('-IMAGE_VIEWER')) {
+                                        chosen = c;
+                                        break;
+                                    }
+                                }
+                                if (!chosen) {
+                                    for (const c of candidates) {
+                                        if (c.im.closest('.imageShowMainImage')) {
+                                            chosen = c;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!chosen) {
+                                    let bestArea = -1;
+                                    for (const c of candidates) {
+                                        const w = c.im.naturalWidth || c.im.clientWidth || 0;
+                                        const h = c.im.naturalHeight || c.im.clientHeight || 0;
+                                        if (w * h > bestArea) {
+                                            bestArea = w * h;
+                                            chosen = c;
+                                        }
+                                    }
+                                }
+                                const hasVideo = !!vr.querySelector('video');
+                                if (!chosen) {
+                                    return {
+                                        mainSrc: '',
+                                        mainId: '',
+                                        natW: 0,
+                                        natH: 0,
+                                        complete: false,
+                                        thumbUrls: thumbs,
+                                        hasVideo,
+                                    };
+                                }
+                                return {
+                                    mainSrc: chosen.s,
+                                    mainId: chosen.im.id || '',
+                                    natW: chosen.im.naturalWidth || 0,
+                                    natH: chosen.im.naturalHeight || 0,
+                                    complete: !!chosen.im.complete,
+                                    thumbUrls: thumbs,
+                                    hasVideo,
+                                };
+                            }"""
+                        )
+                        if isinstance(vr_info, dict):
+                            cur_main_src = vr_info.get("mainSrc") or ""
+                            cur_main_id = vr_info.get("mainId") or ""
+                            cur_nat_w = int(vr_info.get("natW") or 0)
+                            cur_nat_h = int(vr_info.get("natH") or 0)
+                            cur_complete = bool(vr_info.get("complete", bool(cur_main_src)))
+                            thumb_urls = set(vr_info.get("thumbUrls") or [])
+                            slide_has_video = bool(vr_info.get("hasVideo"))
+                        elif isinstance(vr_info, str):
+                            cur_main_src = vr_info
+                            cur_complete = bool(cur_main_src)
+                    except Exception:
+                        cur_main_src = ""
+                        cur_complete = False
+
+                    is_new_slide = (
+                        _slide_idx == 0
+                        or (cur_main_src and cur_main_src != last_main_src)
+                        or (cur_main_id and cur_main_id != last_main_id)
+                    )
+                    is_ready = bool(cur_main_src) and cur_complete and (cur_nat_w > 0 or not isinstance(vr_info, dict)) and is_new_slide
+                    if is_ready:
+                        # Chờ ngắn ~280ms nếu ảnh còn nhỏ <= 1024px phòng trường hợp Zalo hoán đổi preview -> blob HD
+                        if max(cur_nat_w, cur_nat_h) <= 1024 and not upgrade_waited and cur_nat_w > 0:
+                            upgrade_waited = True
+                            self._wait_page_ms(page, 280)
+                            continue
+                        break
+                    if slide_has_video and not cur_main_src:
+                        break
+                    if time.time() >= poll_deadline:
+                        break
+                    self._wait_page_ms(page, 90)
+
+                if slide_has_video and not cur_main_src:
+                    skipped_videos += 1
+                    traversed_items += 1
+                    if len(hd_images) >= target_items or traversed_items >= slide_limit:
+                        break
+                    try:
+                        page.keyboard.press("ArrowRight")
+                        self._wait_page_ms(page, 220)
+                    except Exception:
+                        break
+                    continue
+
+                if cur_main_src:
+                    same_as_last = (cur_main_src == last_main_src) and (not cur_main_id or cur_main_id == last_main_id)
+                    if same_as_last:
+                        unchanged_steps += 1
+                        if unchanged_steps >= 2:
+                            break
+                    else:
+                        if cur_main_src in seen_main_srcs and _slide_idx > 0:
+                            break
+                        seen_main_srcs.add(cur_main_src)
+                        unchanged_steps = 0
+                        last_main_src = cur_main_src
+                        last_main_id = cur_main_id
+
+                s_imgs, s_errs = self._save_message_images(
+                    page.request,
+                    viewer_root,
+                    group_name,
+                    v_text,
+                    exclude_urls=thumb_urls if thumb_urls else None,
+                )
+                if s_errs:
+                    hd_errors.extend(s_errs)
+                if cur_main_src and len(s_imgs) > 1:
+                    matched = [
+                        vi
+                        for vi in s_imgs
+                        if (vi.get("url") == cur_main_src or vi.get("source_url") == cur_main_src)
+                    ]
+                    if matched:
+                        s_imgs = matched[:1]
+
+                crossed_to_other_room = False
+                for vi in s_imgs:
+                    v_path = vi.get("path")
+                    v_hash = _image_content_hash(vi) or (Path(v_path).stem if v_path else None)
+                    if v_path and v_path not in existing_hd_paths:
+                        if v_hash and v_hash in viewer_seen_img_hashes and v_hash not in own_hashes:
+                            crossed_to_other_room = True
+                            break
+                        hd_images.append(vi)
+                        existing_hd_paths.add(v_path)
+                        if v_hash:
+                            viewer_seen_img_hashes.add(v_hash)
+                if crossed_to_other_room:
+                    break
+                traversed_items += 1
+                if len(hd_images) >= target_items or traversed_items >= slide_limit:
+                    break
+                try:
+                    page.keyboard.press("ArrowRight")
+                    self._wait_page_ms(page, 220)
+                except Exception:
+                    break
+        except Exception:
+            pass
+        finally:
+            if viewer_opened:
+                try:
+                    page.keyboard.press("Escape")
+                    self._wait_page_ms(page, 150)
+                    close_btn = page.locator(
+                        "[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, "
+                        ".image-show__close, .imageShow [class*='close'], "
+                        "[data-translate-title='STR_CLOSE'], [title='Đóng']"
+                    ).first
+                    if close_btn.count() > 0 and close_btn.is_visible():
+                        close_btn.click(timeout=500)
+                    if top_anchor_info:
+                        page.evaluate(
+                            """(anc) => {
+                                if (!anc) return;
+                                let el = null;
+                                if (anc.uid && (anc.uid.startsWith('bb_msg_id_') || anc.uid.startsWith('msg_') || anc.uid.startsWith('message-frame_'))) {
+                                    el = document.getElementById(anc.uid);
+                                }
+                                if (!el && anc.qid) el = document.querySelector(`[data-qid="${anc.qid}"]`);
+                                if (!el && anc.scanUid) el = document.querySelector(`[data-zalo-scan-uid="${anc.scanUid}"]`);
+                                if (el && typeof el.scrollIntoView === 'function') {
+                                    try { el.scrollIntoView({ behavior: 'instant', block: 'start' }); } catch (e) {}
+                                }
+                            }""",
+                            top_anchor_info,
+                        )
+                except Exception:
+                    pass
+        return hd_images, hd_errors
+
     def launch_for_login(self) -> Dict[str, Any]:
         return launch_zalo_login()
 
@@ -836,6 +1116,10 @@ class ZaloCollector:
                         )
                         is_preceding_group = _is_group_in_set(group_name, _get_effective_preceding_groups())
                         max_room_imgs = _get_max_images_per_room()
+                        try:
+                            use_hd_viewer = bool(load_config().get("zalo_hd_images", True))
+                        except Exception:
+                            use_hd_viewer = True
                         group_id_token = ""
                         idb_meta: Dict[str, Any] = {}
                         idb_refresh_count = 0
@@ -1924,12 +2208,36 @@ class ZaloCollector:
                                                     has_plus_overlay = True
                                                     plus_count = plus_eval
                                             video_count = int(snap.get("videoCount") or 0) if use_dom_snapshot else 0
-                                            expected_album_count = (
-                                                min(max_room_imgs, (max(1, len(images) - 1) + plus_count) if len(images) >= 2 else (len(images) + plus_count))
-                                                if plus_count > 0
-                                                else max_room_imgs
+                                            album_tile_cnt_for_viewer = int(snap.get("albumTileCount") or 0) if use_dom_snapshot else 0
+                                            if has_plus_overlay:
+                                                if plus_count > 0:
+                                                    expected_album_count = min(
+                                                        max_room_imgs,
+                                                        (max(1, len(images) - 1) + plus_count)
+                                                        if len(images) >= 2
+                                                        else (len(images) + plus_count),
+                                                    )
+                                                else:
+                                                    expected_album_count = max_room_imgs
+                                            else:
+                                                expected_album_count = min(
+                                                    max_room_imgs,
+                                                    max(len(images), album_tile_cnt_for_viewer),
+                                                )
+                                            should_open_viewer = (
+                                                (has_plus_overlay and (len(images) + video_count) < expected_album_count)
+                                                or (use_hd_viewer and len(images) > 0)
                                             )
-                                            if has_plus_overlay and (len(images) + video_count) < expected_album_count:
+                                            if should_open_viewer:
+                                                own_hashes = {
+                                                    _h
+                                                    for _im in images
+                                                    for _h in (
+                                                        _image_content_hash(_im)
+                                                        or (Path(_im["path"]).stem if _im.get("path") else None),
+                                                    )
+                                                    if _h
+                                                }
                                                 deferred_viewer_tasks.append(
                                                     {
                                                         "bubble": active_bubble,
@@ -1938,11 +2246,12 @@ class ZaloCollector:
                                                         "snap_frame": str(snap.get("frameId") or ""),
                                                         "scan_uid": scan_uid,
                                                         "bubble_key": bubble_key,
-                                                        "album_tile_count": int(snap.get("albumTileCount") or 0) if use_dom_snapshot else 0,
+                                                        "album_tile_count": album_tile_cnt_for_viewer,
                                                         "text": text,
                                                         "plus_count": plus_count,
                                                         "video_count": video_count,
                                                         "expected_album_count": expected_album_count,
+                                                        "own_bubble_hashes": own_hashes,
                                                         "target_msg": None,
                                                         "images": images,
                                                         "image_errors": image_errors,
@@ -2109,160 +2418,65 @@ class ZaloCollector:
                                         v_bubble = vtask.get("bubble")
                                     if v_bubble is None:
                                         continue
-                                    media_imgs_loc = v_bubble.locator(".album__item img, .photo-item img, .picture-item img, .chat-image img, div.picture img, [data-component='photo'] img")
-                                    if media_imgs_loc.count() > 0:
-                                        first_img = getattr(media_imgs_loc, "last", None) or media_imgs_loc.first
-                                    else:
-                                        fallback_imgs_loc = v_bubble.locator("img")
-                                        first_img = getattr(fallback_imgs_loc, "last", None) or fallback_imgs_loc.first
-                                    if first_img.count() == 0:
-                                        continue
                                     v_images = vtask["images"]
                                     v_errors = vtask["image_errors"]
                                     v_text = vtask["text"]
-                                    v_plus = vtask["plus_count"]
                                     v_video = vtask["video_count"]
                                     v_expected = vtask["expected_album_count"]
-                                    try:
-                                        first_img.click(timeout=1000)
-                                        page.wait_for_selector(".photo-viewer, [class*='image-viewer'], .image-show, .image-show__thumb", timeout=1800)
-                                        self._wait_page_ms(page, 300)
-                                        viewer_root = page.locator(".photo-viewer, [class*='image-viewer'], .image-show").first
-                                        if viewer_root.count() == 0:
-                                            viewer_root = page.locator(".image-show__thumb").first
-                                        if viewer_root.count() > 0:
-                                            existing_paths = {img.get("path") for img in v_images if img.get("path")}
-                                            seen_main_srcs = set()
-                                            unchanged_steps = 0
-                                            last_main_src = None
-                                            slide_limit = min(max_room_imgs, v_plus + 1) if v_plus > 0 else max_room_imgs
-                                            traversed_items = 0
-                                            for _slide_idx in range(slide_limit):
-                                                if (len(v_images) + v_video) >= v_expected or traversed_items >= slide_limit:
+                                    v_own_hashes = vtask.get("own_bubble_hashes") or set()
+                                    original_fallback = list(v_images)
+                                    hd_images, hd_errs = self._capture_viewer_hd_images(
+                                        page=page,
+                                        v_bubble=v_bubble,
+                                        group_name=group_name,
+                                        v_text=v_text,
+                                        expected_count=v_expected,
+                                        video_count=v_video,
+                                        max_room_imgs=max_room_imgs,
+                                        viewer_seen_img_hashes=viewer_seen_img_hashes,
+                                        own_bubble_hashes=v_own_hashes,
+                                        top_anchor_info=top_anchor_info,
+                                    )
+                                    if hd_errs:
+                                        v_errors.extend(hd_errs)
+                                    if hd_images:
+                                        merged_imgs = list(hd_images)
+                                        if len(merged_imgs) < len(original_fallback):
+                                            seen_paths = {im.get("path") for im in merged_imgs if im.get("path")}
+                                            seen_hashes = {
+                                                _h
+                                                for im in merged_imgs
+                                                for _h in (
+                                                    _image_content_hash(im)
+                                                    or (Path(im["path"]).stem if im.get("path") else None),
+                                                )
+                                                if _h
+                                            }
+                                            for fb_img in original_fallback[len(hd_images):]:
+                                                if len(merged_imgs) >= max_room_imgs:
                                                     break
-                                                cur_main_src = ""
-                                                thumb_urls = set()
-                                                slide_has_video = False
-                                                poll_deadline = time.time() + (0.9 if _slide_idx > 0 else 0.3)
-                                                while True:
-                                                    try:
-                                                        vr_info = viewer_root.evaluate("""(vr) => {
-                                                            const imgs = Array.from(vr.querySelectorAll('img'));
-                                                            let best = '';
-                                                            let bestArea = 0;
-                                                            const thumbs = [];
-                                                            for (const im of imgs) {
-                                                                const s = (im.currentSrc || im.getAttribute('src') || '').trim();
-                                                                if (!s || s.startsWith('data:image/svg') || s.includes('R0lGODlhAQAB')) continue;
-                                                                if (im.closest('[class*="thumb"]')) {
-                                                                    thumbs.push(s);
-                                                                    continue;
-                                                                }
-                                                                const w = im.naturalWidth || im.clientWidth || 0;
-                                                                const h = im.naturalHeight || im.clientHeight || 0;
-                                                                if (w * h > bestArea) {
-                                                                    bestArea = w * h;
-                                                                    best = s;
-                                                                }
-                                                            }
-                                                            const hasVideo = !!vr.querySelector('video');
-                                                            return { mainSrc: best, thumbUrls: thumbs, hasVideo };
-                                                        }""")
-                                                        if isinstance(vr_info, dict):
-                                                            cur_main_src = vr_info.get("mainSrc") or ""
-                                                            thumb_urls = set(vr_info.get("thumbUrls") or [])
-                                                            slide_has_video = bool(vr_info.get("hasVideo"))
-                                                        elif isinstance(vr_info, str):
-                                                            cur_main_src = vr_info
-                                                    except Exception:
-                                                        cur_main_src = ""
-                                                    if _slide_idx == 0 or (cur_main_src and cur_main_src != last_main_src) or slide_has_video or time.time() >= poll_deadline:
-                                                        break
-                                                    self._wait_page_ms(page, 100)
-
-                                                if slide_has_video and not cur_main_src:
-                                                    traversed_items += 1
-                                                    try:
-                                                        page.keyboard.press("ArrowRight")
-                                                        self._wait_page_ms(page, 220)
-                                                    except Exception:
-                                                        break
+                                                fb_path = fb_img.get("path")
+                                                fb_hash = _image_content_hash(fb_img) or (
+                                                    Path(fb_path).stem if fb_path else None
+                                                )
+                                                if (fb_path and fb_path in seen_paths) or (
+                                                    fb_hash and fb_hash in seen_hashes
+                                                ):
                                                     continue
-
-                                                if cur_main_src:
-                                                    if cur_main_src == last_main_src:
-                                                        unchanged_steps += 1
-                                                        if unchanged_steps >= 2:
-                                                            break
-                                                    else:
-                                                        if cur_main_src in seen_main_srcs and _slide_idx > 0:
-                                                            break
-                                                        seen_main_srcs.add(cur_main_src)
-                                                        unchanged_steps = 0
-                                                        last_main_src = cur_main_src
-                                                s_imgs, s_errs = self._save_message_images(
-                                                    page.request,
-                                                    viewer_root,
-                                                    group_name,
-                                                    v_text,
-                                                    exclude_urls=thumb_urls if thumb_urls else None,
-                                                )
-                                                if s_errs:
-                                                    v_errors.extend(s_errs)
-                                                if cur_main_src and len(s_imgs) > 1:
-                                                    matched = [
-                                                        vi for vi in s_imgs
-                                                        if (vi.get("url") == cur_main_src or vi.get("source_url") == cur_main_src)
-                                                    ]
-                                                    if matched:
-                                                        s_imgs = matched[:1]
-                                                crossed_to_other_room = False
-                                                for vi in s_imgs:
-                                                    v_path = vi.get("path")
-                                                    v_hash = _image_content_hash(vi) or (Path(v_path).stem if v_path else None)
-                                                    if v_path and v_path not in existing_paths:
-                                                        if v_hash and v_hash in viewer_seen_img_hashes:
-                                                            crossed_to_other_room = True
-                                                            break
-                                                        v_images.append(vi)
-                                                        existing_paths.add(v_path)
-                                                        if v_hash:
-                                                            viewer_seen_img_hashes.add(v_hash)
-                                                if crossed_to_other_room:
-                                                    break
-                                                traversed_items += 1
-                                                if (len(v_images) + v_video) >= v_expected or traversed_items >= slide_limit:
-                                                    break
-                                                try:
-                                                    page.keyboard.press("ArrowRight")
-                                                    self._wait_page_ms(page, 220)
-                                                except Exception:
-                                                    break
-                                    finally:
-                                        try:
-                                            page.keyboard.press("Escape")
-                                            self._wait_page_ms(page, 150)
-                                            close_btn = page.locator("[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, .image-show__close, .image-show [class*='close'], [data-translate-title='STR_CLOSE'], [title='Đóng']").first
-                                            if close_btn.count() > 0 and close_btn.is_visible():
-                                                close_btn.click(timeout=500)
-                                            if top_anchor_info:
-                                                page.evaluate(
-                                                    """(anc) => {
-                                                        if (!anc) return;
-                                                        let el = null;
-                                                        if (anc.uid && (anc.uid.startsWith('bb_msg_id_') || anc.uid.startsWith('msg_') || anc.uid.startsWith('message-frame_'))) {
-                                                            el = document.getElementById(anc.uid);
-                                                        }
-                                                        if (!el && anc.qid) el = document.querySelector(`[data-qid="${anc.qid}"]`);
-                                                        if (!el && anc.scanUid) el = document.querySelector(`[data-zalo-scan-uid="${anc.scanUid}"]`);
-                                                        if (el && typeof el.scrollIntoView === 'function') {
-                                                            try { el.scrollIntoView({ behavior: 'instant', block: 'start' }); } catch (e) {}
-                                                        }
-                                                    }""",
-                                                    top_anchor_info,
-                                                )
-                                        except Exception:
-                                            pass
+                                                merged_imgs.append(fb_img)
+                                                if fb_path:
+                                                    seen_paths.add(fb_path)
+                                                if fb_hash:
+                                                    seen_hashes.add(fb_hash)
+                                        v_images[:] = _dedupe_images(
+                                            merged_imgs, max_images=max_room_imgs
+                                        )
+                                        for _h_img in hd_images:
+                                            _hh = _image_content_hash(_h_img) or (
+                                                Path(_h_img["path"]).stem if _h_img.get("path") else None
+                                            )
+                                            if _hh:
+                                                viewer_seen_img_hashes.add(_hh)
                                     v_bkey = vtask["bubble_key"]
                                     v_tile_cnt = vtask["album_tile_count"]
                                     if (v_images or v_errors) and not v_errors and (v_tile_cnt == 0 or len(v_images) >= v_tile_cnt):
@@ -2644,6 +2858,31 @@ class ZaloCollector:
                                             group_name,
                                             extra_text,
                                         )
+                                        if use_hd_viewer and extra_imgs:
+                                            extra_own_hashes = {
+                                                _h
+                                                for _im in extra_imgs
+                                                for _h in (
+                                                    _image_content_hash(_im)
+                                                    or (Path(_im["path"]).stem if _im.get("path") else None),
+                                                )
+                                                if _h
+                                            }
+                                            extra_hd_imgs, extra_hd_errs = self._capture_viewer_hd_images(
+                                                page=page,
+                                                v_bubble=extra_b,
+                                                group_name=group_name,
+                                                v_text=extra_text,
+                                                expected_count=len(extra_imgs),
+                                                video_count=0,
+                                                max_room_imgs=max_room_imgs,
+                                                viewer_seen_img_hashes=viewer_seen_img_hashes,
+                                                own_bubble_hashes=extra_own_hashes,
+                                            )
+                                            if extra_hd_errs:
+                                                extra_errs.extend(extra_hd_errs)
+                                            if extra_hd_imgs:
+                                                extra_imgs = extra_hd_imgs
                                         if extra_imgs or extra_errs:
                                             seen_bubble_keys.add(extra_key)
                                             scanned_bubble_keys_with_media.add(extra_key)

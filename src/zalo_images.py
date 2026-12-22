@@ -123,7 +123,7 @@ def _save_message_images(
                                     const ctx = canvas.getContext('2d');
                                     if (ctx) {
                                         ctx.drawImage(imgEl, 0, 0);
-                                        return canvas.toDataURL('image/jpeg', 0.92);
+                                        return canvas.toDataURL('image/jpeg', 0.98);
                                     }
                                 }
                                 throw secondErr;

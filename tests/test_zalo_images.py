@@ -1504,5 +1504,322 @@ class ZaloImagePersistenceTests(unittest.TestCase):
         self.assertEqual([i["path"] for i in unmatched2[0]["images"]], [i["path"] for i in orphan_before_sticker])
 
 
+class ZaloViewerHdCaptureTests(unittest.TestCase):
+    def _make_mock_bubble(self, img_count=1):
+        first_img = MagicMock()
+        first_img.count.return_value = 1 if img_count > 0 else 0
+        imgs_loc = MagicMock()
+        imgs_loc.count.return_value = img_count
+        imgs_loc.first = first_img
+        bubble = MagicMock()
+        bubble.locator.return_value = imgs_loc
+        return bubble, first_img
+
+    def test_capture_viewer_uses_camelcase_selectors_and_excludes_thumbs(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        bubble, first_img = self._make_mock_bubble(img_count=1)
+
+        viewer_root = MagicMock()
+        viewer_root.count.return_value = 1
+        viewer_root.evaluate.return_value = {
+            "mainSrc": "blob:https://chat.zalo.me/hd-main-1",
+            "mainId": "img-123-IMAGE_VIEWER",
+            "natW": 1200,
+            "natH": 1600,
+            "complete": True,
+            "thumbUrls": ["blob:https://chat.zalo.me/strip-thumb-1"],
+            "hasVideo": False,
+        }
+        close_btn = MagicMock()
+        close_btn.count.return_value = 1
+        close_btn.is_visible.return_value = True
+
+        seen_selectors = []
+
+        def page_locator(sel):
+            seen_selectors.append(sel)
+            loc = MagicMock()
+            if "close" in sel or "STR_CLOSE" in sel:
+                loc.first = close_btn
+            else:
+                loc.first = viewer_root
+            return loc
+
+        page = MagicMock()
+        page.request = MagicMock()
+        page.locator.side_effect = page_locator
+
+        hd_img = {
+            "url": "",
+            "source_url": "blob:https://chat.zalo.me/hd-main-1",
+            "path": "data/zalo_images/hd_1.jpg",
+        }
+        thumb_img = {
+            "url": "",
+            "source_url": "blob:https://chat.zalo.me/strip-thumb-1",
+            "path": "data/zalo_images/thumb_1.jpg",
+        }
+
+        with patch.object(
+            collector,
+            "_save_message_images",
+            return_value=([thumb_img, hd_img], []),
+        ) as save_mock, patch.object(collector, "_wait_page_ms"):
+            imgs, errs = collector._capture_viewer_hd_images(
+                page=page,
+                v_bubble=bubble,
+                group_name="NHÓM TEST",
+                v_text="Tin phòng",
+                expected_count=1,
+                video_count=0,
+                max_room_imgs=12,
+                viewer_seen_img_hashes=set(),
+                own_bubble_hashes=set(),
+            )
+
+        self.assertEqual(errs, [])
+        self.assertEqual(imgs, [hd_img])
+        first_img.click.assert_called_once()
+        waited_sel = page.wait_for_selector.call_args.args[0]
+        self.assertIn(".imageShowMainImage img", waited_sel)
+        self.assertIn("img[id$='-IMAGE_VIEWER']", waited_sel)
+        self.assertIn(".imageShow", waited_sel)
+        root_sel = seen_selectors[0]
+        self.assertNotIn(".image-show__thumb", root_sel)
+        self.assertIn(".photo-player-container__photo", root_sel)
+        self.assertEqual(
+            save_mock.call_args.kwargs.get("exclude_urls"),
+            {"blob:https://chat.zalo.me/strip-thumb-1"},
+        )
+        page.keyboard.press.assert_any_call("Escape")
+        close_btn.click.assert_called_once()
+
+    def test_capture_viewer_allows_own_bubble_hash_without_false_boundary(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        bubble, _ = self._make_mock_bubble(img_count=1)
+
+        viewer_root = MagicMock()
+        viewer_root.count.return_value = 1
+        viewer_root.evaluate.return_value = {
+            "mainSrc": "blob:https://chat.zalo.me/same-small-img",
+            "mainId": "img-999-IMAGE_VIEWER",
+            "natW": 600,
+            "natH": 800,
+            "complete": True,
+            "thumbUrls": [],
+            "hasVideo": False,
+        }
+        close_btn = MagicMock()
+        close_btn.count.return_value = 0
+
+        def page_locator(sel):
+            loc = MagicMock()
+            loc.first = close_btn if "STR_CLOSE" in sel else viewer_root
+            return loc
+
+        page = MagicMock()
+        page.request = MagicMock()
+        page.locator.side_effect = page_locator
+
+        same_hash = "a" * 64
+        same_img = {
+            "url": "",
+            "source_url": "blob:https://chat.zalo.me/same-small-img",
+            "path": f"data/zalo_images/{same_hash}.jpg",
+        }
+        viewer_seen = {same_hash}
+
+        with patch.object(
+            collector, "_save_message_images", return_value=([same_img], [])
+        ), patch.object(collector, "_wait_page_ms"):
+            imgs, errs = collector._capture_viewer_hd_images(
+                page=page,
+                v_bubble=bubble,
+                group_name="NHÓM TEST",
+                v_text="Ảnh nhỏ gốc",
+                expected_count=1,
+                video_count=0,
+                max_room_imgs=12,
+                viewer_seen_img_hashes=viewer_seen,
+                own_bubble_hashes={same_hash},
+            )
+
+        self.assertEqual(errs, [])
+        self.assertEqual(imgs, [same_img])
+
+    def test_capture_viewer_stops_on_foreign_seen_hash(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        bubble, _ = self._make_mock_bubble(img_count=1)
+
+        viewer_root = MagicMock()
+        viewer_root.count.return_value = 1
+        viewer_root.evaluate.side_effect = [
+            {
+                "mainSrc": "blob:https://chat.zalo.me/hd-own",
+                "mainId": "img-1-IMAGE_VIEWER",
+                "natW": 1200,
+                "natH": 1600,
+                "complete": True,
+                "thumbUrls": [],
+                "hasVideo": False,
+            },
+            {
+                "mainSrc": "blob:https://chat.zalo.me/hd-other-room",
+                "mainId": "img-2-IMAGE_VIEWER",
+                "natW": 1200,
+                "natH": 1600,
+                "complete": True,
+                "thumbUrls": [],
+                "hasVideo": False,
+            },
+        ]
+        close_btn = MagicMock()
+        close_btn.count.return_value = 0
+
+        def page_locator(sel):
+            loc = MagicMock()
+            loc.first = close_btn if "STR_CLOSE" in sel else viewer_root
+            return loc
+
+        page = MagicMock()
+        page.request = MagicMock()
+        page.locator.side_effect = page_locator
+
+        own_img = {"url": "", "source_url": "blob:https://chat.zalo.me/hd-own", "path": f"data/zalo_images/{'b' * 64}.jpg"}
+        foreign_hash = "c" * 64
+        foreign_img = {"url": "", "source_url": "blob:https://chat.zalo.me/hd-other-room", "path": f"data/zalo_images/{foreign_hash}.jpg"}
+
+        with patch.object(
+            collector,
+            "_save_message_images",
+            side_effect=[([own_img], []), ([foreign_img], [])],
+        ), patch.object(collector, "_wait_page_ms"):
+            imgs, errs = collector._capture_viewer_hd_images(
+                page=page,
+                v_bubble=bubble,
+                group_name="NHÓM TEST",
+                v_text="Tin phòng",
+                expected_count=2,
+                video_count=0,
+                max_room_imgs=12,
+                viewer_seen_img_hashes={foreign_hash},
+                own_bubble_hashes=set(),
+            )
+
+        self.assertEqual(errs, [])
+        self.assertEqual(imgs, [own_img])
+
+    def test_capture_viewer_returns_empty_on_open_failure_so_fallback_survives(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        bubble, first_img = self._make_mock_bubble(img_count=1)
+        first_img.click.side_effect = TimeoutError("click timed out")
+
+        page = MagicMock()
+        with patch.object(collector, "_wait_page_ms"):
+            imgs, errs = collector._capture_viewer_hd_images(
+                page=page,
+                v_bubble=bubble,
+                group_name="NHÓM TEST",
+                v_text="Tin phòng",
+                expected_count=1,
+                video_count=0,
+                max_room_imgs=12,
+                viewer_seen_img_hashes=set(),
+                own_bubble_hashes={"d" * 64},
+            )
+
+        self.assertEqual(imgs, [])
+        self.assertEqual(errs, [])
+
+    def test_scan_replaces_lowres_thumbnails_with_viewer_hd_images(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        collector.headless = True
+
+        lowres_img = {"url": "", "source_url": "blob:low", "path": "data/zalo_images/low_1.jpg"}
+        hd_img = {"url": "", "source_url": "blob:hd", "path": "data/zalo_images/hd_1.jpg"}
+
+        # Simulate a minimal end-to-end scan_group_messages run with 1 photo bubble
+        fake_page = MagicMock()
+        fake_page.url = "https://chat.zalo.me"
+        fake_page.is_closed.return_value = False
+        fake_page.request = MagicMock()
+
+        def fake_evaluate(script, *args):
+            if "querySelectorAll" in script and "bb_msg_id_" in script and "albumTileCount" in script:
+                return [
+                    {
+                        "uid": "bb_msg_id_1796545118527",
+                        "qid": "1796545118527",
+                        "frameId": "",
+                        "domId": "bb_msg_id_1796545118527",
+                        "rawText": "",
+                        "sender": "Người bán",
+                        "senderUid": "uid:1",
+                        "timeStr": "12:00",
+                        "hasMedia": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                        "albumTileCount": 1,
+                        "videoCount": 0,
+                        "groupedWithPrev": False,
+                        "isRecalled": False,
+                        "scanUid": "s1",
+                        "dateLabel": "",
+                        "cliMsgId": "1796545118527",
+                    }
+                ]
+            if "scrollHeight" in script:
+                return {"scrollTop": 0, "scrollHeight": 100, "clientHeight": 800}
+            return None
+
+        fake_page.evaluate.side_effect = fake_evaluate
+
+        bubble_loc = MagicMock()
+        bubble_loc.count.return_value = 1
+        bubble_loc.inner_text.return_value = ""
+        fake_locator_obj = MagicMock()
+        fake_locator_obj.count.return_value = 1
+        fake_locator_obj.is_visible.return_value = True
+        fake_locator_obj.first = bubble_loc
+        fake_locator_obj.bounding_box.return_value = {"x": 0, "y": 0, "width": 500, "height": 500}
+        fake_page.locator.return_value = fake_locator_obj
+
+        fake_ctx = MagicMock()
+        fake_ctx.pages = [fake_page]
+        fake_pw = MagicMock()
+        fake_pw.__enter__.return_value = fake_pw
+        fake_pw.__exit__.return_value = False
+
+        unmatched_captured = []
+        with patch("playwright.sync_api.sync_playwright", return_value=fake_pw), \
+             patch.object(collector, "_get_browser_context", return_value=fake_ctx), \
+             patch.object(collector, "_dismiss_popups"), \
+             patch.object(collector, "_wait_page_ms"), \
+             patch.object(zalo_collector, "_click_exact_group", return_value=True), \
+             patch.object(zalo_collector, "load_config", return_value={"zalo_hd_images": True}), \
+             patch.object(zalo_collector, "get_existing_message_hashes", return_value=set()), \
+             patch.object(zalo_collector, "get_existing_cli_msg_ids", return_value=set()), \
+             patch.object(zalo_collector, "get_existing_room_image_hashes", return_value=set()), \
+             patch.object(zalo_collector, "get_last_scan_time", return_value=None), \
+             patch.object(zalo_collector, "set_last_scan_time"), \
+             patch.object(collector, "_save_message_images", return_value=([lowres_img], [])), \
+             patch.object(collector, "_capture_viewer_hd_images", return_value=([hd_img], [])):
+            collector.scan_group_messages(
+                target_groups=["NHÓM TEST"],
+                max_messages_per_group=5,
+                on_unmatched_images=lambda m: unmatched_captured.append(m),
+                skip_existing=False,
+            )
+
+        self.assertTrue(unmatched_captured, "Expected unmatched photo message to be emitted")
+        all_paths = [
+            im["path"]
+            for m in unmatched_captured
+            for im in m.get("images", [])
+        ]
+        self.assertEqual(all_paths, ["data/zalo_images/hd_1.jpg"])
+
+
 if __name__ == "__main__":
     unittest.main()
