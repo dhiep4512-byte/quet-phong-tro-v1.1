@@ -34,6 +34,7 @@ SHEET_COLUMNS = [
     ("Phí máy giặt (đồng)", "washing_machine_fee"),
     ("Máy giặt chung/riêng", "washing_machine_type"),
     ("Phí gửi xe (đồng)", "parking_fee"),
+    ("Giới hạn xe máy", "motorbike_limit"),
     ("Tiền cọc", "deposit_terms"),
     ("Số người tối đa", "max_occupants"),
     ("Thú cưng", "pets"),

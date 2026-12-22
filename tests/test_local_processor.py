@@ -722,6 +722,16 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         res = self.processor.extract_room_info("Phòng 301 - 4tr5 (giới hạn 4 người)")
         self.assertEqual(res["listing_details"]["max_occupants"], 4)
 
+    def test_motorbike_limit(self):
+        res = self.processor.extract_room_info("Phòng 301 - 4tr5, 2 xe máy, xe: 100k/xe")
+        self.assertEqual(res["listing_details"]["motorbike_limit"], "2 xe máy")
+
+        res_typo = self.processor.extract_room_info("Phòng 302 - 4tr5 (giới hạn 2 xe mấy)")
+        self.assertEqual(res_typo["listing_details"]["motorbike_limit"], "2 xe mấy")
+
+        res_empty = self.processor.extract_room_info("Phòng 303 - 4tr5, điện 4k")
+        self.assertEqual(res_empty["listing_details"]["motorbike_limit"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

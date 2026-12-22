@@ -26,6 +26,7 @@ LISTING_DETAIL_LABELS = {
     "washing_machine_fee": "Phí máy giặt (đồng)",
     "washing_machine_type": "Máy giặt chung/riêng",
     "parking_fee": "Phí gửi xe (đồng)",
+    "motorbike_limit": "Giới hạn xe máy",
     "deposit_terms": "Tiền cọc",
     "max_occupants": "Số người tối đa",
     "pets": "Thú cưng",
@@ -1359,6 +1360,11 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         raw_text,
         re.IGNORECASE,
     )
+    motorbike_limit = re.search(
+        r"\b(\d+\s*xe\s*(?:máy|mấy))\b",
+        raw_text,
+        re.IGNORECASE,
+    )
     washing_types = list(dict.fromkeys(
         match.casefold()
         for match in re.findall(r"máy giặt(?:\s*sấy)?\s*(chung|riêng)", raw_text, re.IGNORECASE)
@@ -1450,6 +1456,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         "washing_machine_fee": washing_fee,
         "washing_machine_type": "/".join(washing_types),
         "parking_fee": _amount_to_vnd(parking.group(1)) if parking else "",
+        "motorbike_limit": re.sub(r"\s+", " ", motorbike_limit.group(1).strip()) if motorbike_limit else "",
         "deposit_terms": deposit_terms,
         "max_occupants": (
             int(max_people.group(1))
