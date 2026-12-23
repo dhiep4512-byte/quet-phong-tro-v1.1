@@ -35,13 +35,44 @@ LISTING_DETAIL_LABELS = {
 }
 
 
-def format_fee_with_unit(fee: Any, unit: str = "") -> str:
+def format_fee_k(value: Any) -> Any:
+    """Chuyển số tiền >= 1000 chia hết cho 100 sang dạng k (vd 4000 -> 4k, 3800 -> 3.8k)."""
+    if value in ("", None) or isinstance(value, bool):
+        return value if isinstance(value, bool) else ""
+    try:
+        num = int(Decimal(str(value).strip()))
+    except Exception:
+        return value
+    if num >= 1000 and num % 100 == 0:
+        if num % 1000 == 0:
+            return f"{num // 1000}k"
+        return f"{num / 1000:g}k"
+    return num
+
+
+def format_fee_with_unit(fee: Any, unit: str = "", use_k: bool = False) -> str:
     """Gộp giá phí và đơn vị thành 1 chuỗi hiển thị."""
+    if use_k and fee not in ("", None):
+        fee = format_fee_k(fee)
     fee_str = "" if fee in ("", None) else str(fee).strip()
     unit_str = str(unit or "").strip()
     if fee_str and unit_str:
         return f"{fee_str}/{unit_str}"
     return fee_str or unit_str
+
+
+def format_combined_fee_display(value: Any) -> Any:
+    """Định dạng phần số ở đầu chuỗi phí/đơn vị sang dạng k (vd 35000/m3 -> 35k/m3)."""
+    if value in ("", None):
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    fee_part, sep, rest = text.partition("/")
+    formatted_fee = format_fee_k(fee_part)
+    if sep:
+        return f"{formatted_fee}/{rest}" if formatted_fee not in ("", None) else rest
+    return formatted_fee
 
 
 def format_water(water_fee: Any, water_unit: str = "") -> str:

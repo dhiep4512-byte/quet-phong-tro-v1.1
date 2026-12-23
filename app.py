@@ -1112,9 +1112,26 @@ def get_cached_table_data(limit: int = 100, scan_session_id: int = None) -> list
                 computed_val = src.local_processor.format_fee_with_unit(
                     display_details.get(fee_key, ""),
                     display_details.get(unit_key, ""),
+                    use_k=True,
                 )
                 if computed_val:
                     display_details[combined_key] = computed_val
+            elif display_details.get(combined_key) not in ("", None):
+                display_details[combined_key] = (
+                    src.local_processor.format_combined_fee_display(
+                        display_details[combined_key]
+                    )
+                )
+        for fee_key in (
+            "electric_fee",
+            "internet_fee",
+            "washing_machine_fee",
+            "parking_fee",
+        ):
+            if fee_key in display_details and display_details[fee_key] not in ("", None):
+                display_details[fee_key] = src.local_processor.format_fee_k(
+                    display_details[fee_key]
+                )
         row = {
             "ID": rm["id"],
             "Thời Gian": src.database.format_vietnam_datetime(

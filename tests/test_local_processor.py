@@ -920,6 +920,19 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         )
         self.assertEqual(res["listing_details"]["common_service"], "150000/người")
 
+    def test_format_fee_k_and_combined_display(self):
+        from src.local_processor import format_combined_fee_display, format_fee_k
+
+        self.assertEqual(format_fee_k(4000), "4k")
+        self.assertEqual(format_fee_k(3800), "3.8k")
+        self.assertEqual(format_fee_k(35000), "35k")
+        self.assertEqual(format_fee_k(100000), "100k")
+        self.assertEqual(format_fee_k(150000), "150k")
+        self.assertEqual(format_fee_k(0), 0)
+        self.assertEqual(format_combined_fee_display("35000/số/khối"), "35k/số/khối")
+        self.assertEqual(format_combined_fee_display("120000/người"), "120k/người")
+        self.assertEqual(format_combined_fee_display("150000/người"), "150k/người")
+
 
 if __name__ == "__main__":
     unittest.main()
