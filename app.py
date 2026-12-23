@@ -1296,7 +1296,7 @@ if tab3.open is not False:
             st.markdown(
                 "<style>div[data-testid='stTextArea']:has(textarea[aria-label='__tab3_edits_payload__']),"
                 "div[data-testid='stButton']:has(button[kind='secondary'][data-testid*='tab3_inline_save_btn'])"
-                "{display:none !important;}</style>",
+                "{position:fixed !important;left:-9999px !important;top:-9999px !important;width:1px !important;height:1px !important;overflow:hidden !important;opacity:0 !important;pointer-events:none !important;}</style>",
                 unsafe_allow_html=True,
             )
             edits_payload = st.text_area("__tab3_edits_payload__", key="tab3_inline_edits_json", label_visibility="collapsed")
@@ -1434,14 +1434,17 @@ if tab3.open is not False:
                         if (Object.keys(changes).length > 0) {
                             const ta = doc.querySelector('textarea[aria-label="__tab3_edits_payload__"]');
                             if (ta) {
+                                ta.focus();
                                 const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
                                 setter.call(ta, JSON.stringify(changes));
                                 ta.dispatchEvent(new Event('input', { bubbles: true }));
+                                ta.dispatchEvent(new Event('change', { bubbles: true }));
+                                ta.blur();
                                 setTimeout(() => {
                                     const btns = Array.from(doc.querySelectorAll('button'));
                                     const saveBtn = btns.find(b => b.innerText.includes('__tab3_save__'));
                                     if (saveBtn) saveBtn.click();
-                                }, 120);
+                                }, 250);
                             }
                         }
                     }
