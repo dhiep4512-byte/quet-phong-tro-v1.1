@@ -586,6 +586,13 @@ def merge_raw_message_images(
                 for alias in aliases:
                     image_indexes[alias] = existing_index
 
+        if stored_images and all(isinstance(im, dict) for im in stored_images):
+            try:
+                from src.zalo_pairing import _dedupe_images
+                stored_images = _dedupe_images(stored_images)
+            except Exception:
+                pass
+
         images_json = json.dumps(stored_images, ensure_ascii=False)
         conn.execute(
             "UPDATE raw_messages SET images_json = ? WHERE id = ?",
@@ -626,6 +633,12 @@ def merge_raw_message_images(
                     room_images[existing_index] = image
                     for alias in aliases:
                         room_image_indexes[alias] = existing_index
+            if room_images and all(isinstance(im, dict) for im in room_images):
+                try:
+                    from src.zalo_pairing import _dedupe_images
+                    room_images = _dedupe_images(room_images)
+                except Exception:
+                    pass
             conn.execute(
                 "UPDATE rooms SET images_json = ? WHERE id = ?",
                 (json.dumps(room_images, ensure_ascii=False), room["id"]),

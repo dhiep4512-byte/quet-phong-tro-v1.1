@@ -49,6 +49,7 @@ from src.zalo_pairing import (
     _is_chat_page_transcript,
     _click_exact_group,
     _dedupe_images,
+    _image_visual_signature,
     _unmatched_image_message,
     _normalize_message_text,
     _is_different_listing_boundary,
@@ -1136,6 +1137,8 @@ class ZaloCollector:
                         confirmed_room_img_hashes = set(existing_room_img_hashes)
                         scanned_bubble_keys_with_media = set()
                         incomplete_media_keys = set()
+                        replaced_fallback_urls = set()
+                        replaced_fallback_hashes = set()
                         total_seen_bubbles = 0
 
                         reached_since_time = False
@@ -1433,12 +1436,19 @@ class ZaloCollector:
                                                 return s.includes('avatar') || s.includes('ava-talk.zadn.vn') || s.includes('ava-grp-talk.zadn.vn') || s.includes('emoji') || s.includes('iconlike') || cls.includes('react-icon');
                                             };
                                             const contentImgs = imgEls.filter(im => !isStickerOnlyImg(im) && !isAvatarOrIcon(im));
-                                            const rawPhotoContainers = skip ? [] : Array.from(el.querySelectorAll('.album__item, .photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture, [data-component="photo"], [data-component="album"], [data-component*="image"]')).filter(
+                                            const albumItems = skip ? [] : Array.from(el.querySelectorAll('.album__item')).filter(
                                                 pc => !isInsideQuote(pc)
                                                     && !pc.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')
                                                     && !(pc.querySelector('video, [class*="video"]') && !pc.querySelector('img'))
                                             );
-                                            const photoContainers = rawPhotoContainers;
+                                            const rawPhotoContainers = skip ? [] : (albumItems.length > 0 ? albumItems : Array.from(el.querySelectorAll('.photo-item, .chat-image, .picture-item, .card-image, .image-item, div.picture, [data-component="photo"], [data-component="album"], [data-component*="image"]')).filter(
+                                                pc => !isInsideQuote(pc)
+                                                    && !pc.querySelector('.recalled-bg-color, [data-translate-inner="STR_RECALLED"]')
+                                                    && !(pc.querySelector('video, [class*="video"]') && !pc.querySelector('img'))
+                                            ));
+                                            const photoContainers = rawPhotoContainers.filter(
+                                                (pc, idx, arr) => !arr.some((other, otherIdx) => otherIdx !== idx && pc.contains(other))
+                                            );
                                             const videoCount = skip ? 0 : Array.from(el.querySelectorAll('video, [class*="video-msg"], [class*="video-item"]')).filter(v => !isInsideQuote(v)).length;
                                             const hasSticker = !skip && (
                                                 ((!!el.querySelector('[data-component="sticker"], .sticker-message, [class*="sticker"]')) && contentImgs.length === 0 && photoContainers.length === 0) ||
@@ -2262,11 +2272,16 @@ class ZaloCollector:
                                     else:
                                         images, image_errors = [], []
                                     album_tile_count = int(snap.get("albumTileCount") or 0) if use_dom_snapshot else 0
-                                    if (images or image_errors) and not image_errors and (album_tile_count == 0 or len(images) >= album_tile_count):
+                                    effective_tile_target = min(album_tile_count, max_room_imgs) if album_tile_count > 0 else 0
+                                    if (images or image_errors) and not image_errors and (effective_tile_target == 0 or len(images) >= effective_tile_target):
                                         scanned_bubble_keys_with_media.add(bubble_key)
                                         if scan_uid:
                                             scanned_bubble_keys_with_media.add(scan_uid)
-                                    elif need_media_scan and (album_tile_count > len(images) or image_errors or (not is_text_candidate and not images)):
+                                        for _extra_bk in (snap.get("uid"), snap.get("qid"), snap.get("frameId")):
+                                            if _extra_bk:
+                                                scanned_bubble_keys_with_media.add(str(_extra_bk))
+                                                scanned_bubble_keys_with_media.add(f"id:{_extra_bk}")
+                                    elif need_media_scan and (effective_tile_target > len(images) or image_errors or (not is_text_candidate and not images)):
                                         incomplete_media_keys.add(bubble_key)
 
                                     if _is_chat_page_transcript(text):
@@ -2442,6 +2457,15 @@ class ZaloCollector:
                                     if hd_images:
                                         merged_imgs = list(hd_images)
                                         if len(merged_imgs) < len(original_fallback):
+                                            has_visual_sigs = any(
+                                                _image_visual_signature(im) is not None
+                                                for im in merged_imgs
+                                            )
+                                            fallback_pool = (
+                                                original_fallback
+                                                if has_visual_sigs
+                                                else original_fallback[len(hd_images):]
+                                            )
                                             seen_paths = {im.get("path") for im in merged_imgs if im.get("path")}
                                             seen_hashes = {
                                                 _h
@@ -2452,9 +2476,7 @@ class ZaloCollector:
                                                 )
                                                 if _h
                                             }
-                                            for fb_img in original_fallback[len(hd_images):]:
-                                                if len(merged_imgs) >= max_room_imgs:
-                                                    break
+                                            for fb_img in fallback_pool:
                                                 fb_path = fb_img.get("path")
                                                 fb_hash = _image_content_hash(fb_img) or (
                                                     Path(fb_path).stem if fb_path else None
@@ -2471,6 +2493,32 @@ class ZaloCollector:
                                         v_images[:] = _dedupe_images(
                                             merged_imgs, max_images=max_room_imgs
                                         )
+                                        kept_paths = {im.get("path") for im in v_images if im.get("path")}
+                                        kept_urls = {
+                                            u
+                                            for im in v_images
+                                            for u in (im.get("url"), im.get("source_url"))
+                                            if u
+                                        }
+                                        for fb_img in original_fallback:
+                                            fb_path = fb_img.get("path")
+                                            fb_url = fb_img.get("url")
+                                            fb_src = fb_img.get("source_url")
+                                            if (
+                                                (fb_path and fb_path in kept_paths)
+                                                or (fb_url and fb_url in kept_urls)
+                                                or (fb_src and fb_src in kept_urls)
+                                            ):
+                                                continue
+                                            if fb_url:
+                                                replaced_fallback_urls.add(fb_url)
+                                            if fb_src:
+                                                replaced_fallback_urls.add(fb_src)
+                                            fb_hash = _image_content_hash(fb_img)
+                                            if fb_hash:
+                                                replaced_fallback_hashes.add(fb_hash)
+                                            if fb_path:
+                                                replaced_fallback_hashes.add(Path(fb_path).stem)
                                         for _h_img in hd_images:
                                             _hh = _image_content_hash(_h_img) or (
                                                 Path(_h_img["path"]).stem if _h_img.get("path") else None
@@ -2479,11 +2527,20 @@ class ZaloCollector:
                                                 viewer_seen_img_hashes.add(_hh)
                                     v_bkey = vtask["bubble_key"]
                                     v_tile_cnt = vtask["album_tile_count"]
-                                    if (v_images or v_errors) and not v_errors and (v_tile_cnt == 0 or len(v_images) >= v_tile_cnt):
+                                    v_tile_target = min(v_tile_cnt, max_room_imgs) if v_tile_cnt > 0 else 0
+                                    if (v_images or v_errors) and not v_errors and (
+                                        v_tile_target == 0
+                                        or len(v_images) >= v_tile_target
+                                        or (hd_images and len(v_images) >= len(original_fallback))
+                                    ):
                                         scanned_bubble_keys_with_media.add(v_bkey)
                                         incomplete_media_keys.discard(v_bkey)
                                         if vtask.get("scan_uid"):
                                             scanned_bubble_keys_with_media.add(vtask["scan_uid"])
+                                        for _extra_vk in (vtask.get("snap_uid"), vtask.get("snap_qid"), vtask.get("snap_frame")):
+                                            if _extra_vk:
+                                                scanned_bubble_keys_with_media.add(str(_extra_vk))
+                                                scanned_bubble_keys_with_media.add(f"id:{_extra_vk}")
                                 except Exception:
                                     pass
 
@@ -2882,6 +2939,16 @@ class ZaloCollector:
                                             if extra_hd_errs:
                                                 extra_errs.extend(extra_hd_errs)
                                             if extra_hd_imgs:
+                                                for _old_extra in extra_imgs:
+                                                    if _old_extra.get("url"):
+                                                        replaced_fallback_urls.add(_old_extra["url"])
+                                                    if _old_extra.get("source_url"):
+                                                        replaced_fallback_urls.add(_old_extra["source_url"])
+                                                    _old_eh = _image_content_hash(_old_extra)
+                                                    if _old_eh:
+                                                        replaced_fallback_hashes.add(_old_eh)
+                                                    if _old_extra.get("path"):
+                                                        replaced_fallback_hashes.add(Path(_old_extra["path"]).stem)
                                                 extra_imgs = extra_hd_imgs
                                         if extra_imgs or extra_errs:
                                             seen_bubble_keys.add(extra_key)
@@ -2957,7 +3024,7 @@ class ZaloCollector:
                             for image in message.get("images", [])
                             if isinstance(image, dict)
                             and (image.get("url") or image.get("source_url"))
-                        } | duplicate_img_urls
+                        } | duplicate_img_urls | replaced_fallback_urls
                         # Chỉ quét ảnh bù toàn trang khi fallback không có dom_snapshot hoặc còn phòng bị thiếu/lỗi ảnh
                         has_empty_rooms = any(
                             m.get("_is_text_candidate") and not m.get("images")
@@ -3027,6 +3094,7 @@ class ZaloCollector:
                                 image["source_bubble_key"] = ""
                                 image.pop("source_bubble_index", None)
                             filtered_page_images.append(image)
+                        confirmed_room_img_hashes.update(replaced_fallback_hashes)
                         for _m in messages_to_process:
                             for _im in _m.get("images", []):
                                 _ih = _image_content_hash(_im) or (Path(_im["path"]).stem if _im.get("path") else None)
@@ -3039,6 +3107,7 @@ class ZaloCollector:
                             messages_to_process,
                             existing_room_image_hashes=confirmed_room_img_hashes,
                         )
+                        confirmed_room_img_hashes.update(replaced_fallback_hashes)
                         for _m in messages_to_process:
                             for _im in _m.get("images", []):
                                 _ih = _image_content_hash(_im) or (Path(_im["path"]).stem if _im.get("path") else None)

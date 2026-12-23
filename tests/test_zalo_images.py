@@ -1820,6 +1820,274 @@ class ZaloViewerHdCaptureTests(unittest.TestCase):
         ]
         self.assertEqual(all_paths, ["data/zalo_images/hd_1.jpg"])
 
+    def _create_hd_and_thumb_pair(self, tmp_dir: Path, seed: int):
+        from PIL import Image, ImageDraw
+
+        hd_img = Image.new("RGB", (600, 800), color=(40 + (seed * 37) % 180, 90, 140))
+        draw = ImageDraw.Draw(hd_img)
+        draw.rectangle(
+            [40 + seed * 30, 60 + seed * 25, 320 + seed * 20, 480 + seed * 20],
+            fill=(220, 180 - (seed * 23) % 120, 60 + (seed * 41) % 150),
+        )
+        draw.ellipse(
+            [120, 200 + seed * 40, 500, 700],
+            fill=(30 + (seed * 53) % 170, 200, 90 + (seed * 29) % 140),
+        )
+        hd_path = tmp_dir / f"hd_{seed}.jpg"
+        hd_img.save(hd_path, format="JPEG", quality=95)
+
+        thumb_img = hd_img.resize((240, 320), Image.Resampling.LANCZOS)
+        thumb_path = tmp_dir / f"thumb_{seed}.jpg"
+        thumb_img.save(thumb_path, format="JPEG", quality=78)
+        return str(hd_path), str(thumb_path)
+
+    def test_dedupe_images_removes_lowres_thumbnail_duplicate_and_keeps_hd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            hd1, th1 = self._create_hd_and_thumb_pair(tmp_dir, 1)
+            hd2, th2 = self._create_hd_and_thumb_pair(tmp_dir, 2)
+
+            # Case 1: HD trước, thumbnail sau (như lỗi room 406: 6 HD + 6 thumb = 12)
+            deduped_hd_first = zalo_pairing._dedupe_images(
+                [
+                    {"path": hd1, "source_url": "blob:hd1"},
+                    {"path": hd2, "source_url": "blob:hd2"},
+                    {"path": th1, "source_url": "blob:th1"},
+                    {"path": th2, "source_url": "blob:th2"},
+                ],
+                max_images=12,
+            )
+            self.assertEqual([im["path"] for im in deduped_hd_first], [hd1, hd2])
+
+            # Case 2: Thumbnail trước, HD sau -> phải nâng cấp in-place lên bản HD
+            deduped_thumb_first = zalo_pairing._dedupe_images(
+                [
+                    {"path": th1, "source_url": "blob:th1"},
+                    {"path": th2, "source_url": "blob:th2"},
+                    {"path": hd1, "source_url": "blob:hd1"},
+                    {"path": hd2, "source_url": "blob:hd2"},
+                ],
+                max_images=2,
+            )
+            self.assertEqual([im["path"] for im in deduped_thumb_first], [hd1, hd2])
+
+    def test_scan_does_not_reattach_replaced_thumbnails_during_page_fallback(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        collector.headless = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            hd_path, thumb_path = self._create_hd_and_thumb_pair(tmp_dir, 3)
+
+            lowres_img = {
+                "url": "",
+                "source_url": "blob:https://chat.zalo.me/thumb-orig-1",
+                "path": thumb_path,
+            }
+            hd_img = {
+                "url": "",
+                "source_url": "blob:https://chat.zalo.me/hd-viewer-1",
+                "path": hd_path,
+            }
+            # Mô phỏng page_fallback thấy lại đúng ảnh thumbnail với source_bubble_key của bubble cũ
+            page_fallback_thumb = {
+                "url": "",
+                "source_url": "blob:https://chat.zalo.me/thumb-orig-1",
+                "path": thumb_path,
+                "source_text": "",
+                "source_bubble_key": "bb_msg_id_1797925250512",
+            }
+
+            fake_page = MagicMock()
+            fake_page.url = "https://chat.zalo.me"
+            fake_page.is_closed.return_value = False
+            fake_page.request = MagicMock()
+
+            def fake_evaluate(script, *args):
+                if "querySelectorAll" in script and "bb_msg_id_" in script and "albumTileCount" in script:
+                    return [
+                        {
+                            "uid": "bb_msg_id_1797925250512",
+                            "qid": "1797925250512",
+                            "frameId": "",
+                            "domId": "bb_msg_id_1797925250512",
+                            "rawText": "",
+                            "nonQuoteText": "",
+                            "sender": "Nguyễn Hải Yến",
+                            "senderUid": "2831448971144118899",
+                            "domTime": "14:40",
+                            "hasMedia": True,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                            "plusCount": 0,
+                            "albumTileCount": 1,
+                            "videoCount": 0,
+                            "groupedWithPrev": False,
+                            "isRecalled": False,
+                            "scanUid": "s_media",
+                            "dateLabel": "",
+                            "inViewport": True,
+                            "inScanBand": True,
+                            "allImgsReady": True,
+                            "imgSrcs": ["blob:https://chat.zalo.me/thumb-orig-1"],
+                        },
+                        {
+                            "uid": "bb_msg_id_1797925286901",
+                            "qid": "1797925286901",
+                            "frameId": "",
+                            "domId": "bb_msg_id_1797925286901",
+                            "rawText": "Mã : ST509\nĐịa chỉ : Số 20 Ngõ 67 Yên Hòa, Cầu Giấy\nGiá : 4tr1\nFull đồ",
+                            "nonQuoteText": "Mã : ST509\nĐịa chỉ : Số 20 Ngõ 67 Yên Hòa, Cầu Giấy\nGiá : 4tr1\nFull đồ",
+                            "sender": "Nguyễn Hải Yến",
+                            "senderUid": "2831448971144118899",
+                            "domTime": "14:41",
+                            "hasMedia": False,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                            "plusCount": 0,
+                            "albumTileCount": 0,
+                            "videoCount": 0,
+                            "groupedWithPrev": True,
+                            "isRecalled": False,
+                            "scanUid": "s_text",
+                            "dateLabel": "",
+                            "inViewport": True,
+                            "inScanBand": True,
+                            "allImgsReady": True,
+                            "imgSrcs": [],
+                        },
+                        {
+                            # Một bài đăng khác không có ảnh để buộc kích hoạt needs_page_fallback = True
+                            "uid": "bb_msg_id_1797925399999",
+                            "qid": "1797925399999",
+                            "frameId": "",
+                            "domId": "bb_msg_id_1797925399999",
+                            "rawText": "Mã : ST999\nĐịa chỉ : Số 18 Ngõ 277 Quan Hoa, Cầu Giấy\nGiá : 4tr5\nFull đồ",
+                            "nonQuoteText": "Mã : ST999\nĐịa chỉ : Số 18 Ngõ 277 Quan Hoa, Cầu Giấy\nGiá : 4tr5\nFull đồ",
+                            "sender": "Nguyễn Hải Yến",
+                            "senderUid": "2831448971144118899",
+                            "domTime": "14:45",
+                            "hasMedia": False,
+                            "hasSticker": False,
+                            "hasPlusOverlay": False,
+                            "plusCount": 0,
+                            "albumTileCount": 0,
+                            "videoCount": 0,
+                            "groupedWithPrev": False,
+                            "isRecalled": False,
+                            "scanUid": "s_empty",
+                            "dateLabel": "",
+                            "inViewport": True,
+                            "inScanBand": True,
+                            "allImgsReady": True,
+                            "imgSrcs": [],
+                        },
+                    ]
+                if "scrollHeight" in script:
+                    return {"scrollTop": 0, "scrollHeight": 100, "clientHeight": 800}
+                return None
+
+            fake_page.evaluate.side_effect = fake_evaluate
+
+            bubble_loc = MagicMock()
+            bubble_loc.count.return_value = 1
+            bubble_loc.inner_text.return_value = ""
+            bubble_loc.is_visible.return_value = True
+            bubble_loc.evaluate.return_value = True
+            fake_locator_obj = MagicMock()
+            fake_locator_obj.count.return_value = 3
+            fake_locator_obj.is_visible.return_value = True
+            fake_locator_obj.first = bubble_loc
+            fake_locator_obj.all.return_value = [bubble_loc, bubble_loc, bubble_loc]
+            fake_locator_obj.bounding_box.return_value = {"x": 0, "y": 0, "width": 500, "height": 500}
+            fake_page.locator.return_value = fake_locator_obj
+
+            fake_ctx = MagicMock()
+            fake_ctx.pages = [fake_page]
+            fake_pw = MagicMock()
+            fake_pw.__enter__.return_value = fake_pw
+            fake_pw.__exit__.return_value = False
+
+            seen_exclude_urls = []
+
+            def fake_save_images(req, scope, grp, txt, exclude_urls=None, include_context=False):
+                if include_context:
+                    seen_exclude_urls.append(set(exclude_urls or set()))
+                    return ([dict(page_fallback_thumb)], [])
+                return ([dict(lowres_img)], [])
+
+            emitted = []
+            with patch("playwright.sync_api.sync_playwright", return_value=fake_pw), \
+                 patch.object(collector, "_get_browser_context", return_value=fake_ctx), \
+                 patch.object(collector, "_dismiss_popups"), \
+                 patch.object(collector, "_wait_page_ms"), \
+                 patch.object(zalo_collector, "_click_exact_group", return_value=True), \
+                 patch.object(zalo_collector, "load_config", return_value={"zalo_hd_images": True}), \
+                 patch.object(zalo_collector, "get_existing_message_hashes", return_value=set()), \
+                 patch.object(zalo_collector, "get_existing_cli_msg_ids", return_value=set()), \
+                 patch.object(zalo_collector, "get_existing_room_image_hashes", return_value=set()), \
+                 patch.object(zalo_collector, "get_last_scan_time", return_value=None), \
+                 patch.object(zalo_collector, "set_last_scan_time"), \
+                 patch.object(collector, "_save_message_images", side_effect=fake_save_images), \
+                 patch.object(collector, "_capture_viewer_hd_images", return_value=([dict(hd_img)], [])):
+                collector.scan_group_messages(
+                    target_groups=["STAR HOMES 3 - NGUỒN HÀNG"],
+                    max_messages_per_group=5,
+                    on_message=lambda m: emitted.append(m),
+                    skip_existing=False,
+                )
+
+            self.assertTrue(seen_exclude_urls, "Expected page_fallback to run because ST999 has no images")
+            self.assertIn(
+                "blob:https://chat.zalo.me/thumb-orig-1",
+                seen_exclude_urls[0],
+                "Replaced thumbnail blob URL must be excluded from page fallback scan",
+            )
+            st509 = next((m for m in emitted if "ST509" in m.get("raw_text", "")), None)
+            self.assertIsNotNone(st509)
+            self.assertEqual([im["path"] for im in st509["images"]], [hd_path])
+
+    def test_merge_raw_message_images_upgrades_thumbnails_to_hd_without_doubling(self):
+        from src import database
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            hd_path, thumb_path = self._create_hd_and_thumb_pair(tmp_dir, 4)
+            test_db = tmp_dir / "test_merge.db"
+            orig_db_path = database.DB_PATH
+            try:
+                database.DB_PATH = test_db
+                database.init_db()
+                raw_text = "Mã ST509\nĐịa chỉ: Số 20 Ngõ 67 Yên Hòa\nGiá 4tr1"
+                raw_id = database.insert_raw_message(
+                    "STAR HOMES 3 - NGUỒN HÀNG",
+                    "Nguyễn Hải Yến",
+                    raw_text,
+                    images=[{"url": "", "path": thumb_path, "source_url": "blob:th"}],
+                    cli_msg_id="1797925286901",
+                )
+                room_id = database.insert_room(
+                    raw_id,
+                    "STAR HOMES 3 - NGUỒN HÀNG",
+                    {
+                        "title": "Test",
+                        "price": "4.1 triệu",
+                        "address": "Số 20 Ngõ 67 Yên Hòa",
+                        "original_text": raw_text,
+                        "images": [{"url": "", "path": thumb_path, "source_url": "blob:th"}],
+                    },
+                )
+                database.merge_raw_message_images(
+                    "STAR HOMES 3 - NGUỒN HÀNG",
+                    raw_text,
+                    images=[{"url": "", "path": hd_path, "source_url": "blob:hd"}],
+                    cli_msg_id="1797925286901",
+                )
+                room = database.get_room_by_id(room_id)
+                self.assertEqual([im["path"] for im in room["images"]], [hd_path])
+            finally:
+                database.DB_PATH = orig_db_path
+
 
 if __name__ == "__main__":
     unittest.main()

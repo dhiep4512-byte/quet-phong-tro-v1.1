@@ -5,6 +5,7 @@ import difflib  # for text similarity
 import time
 import unicodedata
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import List, Dict, Any, Callable, Optional
 from urllib.parse import unquote_to_bytes, urlparse
@@ -317,19 +318,95 @@ def _click_exact_group(page, group_name: str, max_attempts: int = 8) -> None:
     raise RuntimeError(f"Không tìm thấy nhóm khớp chính xác: {group_name}")
 
 
-def _image_content_hash(image: Dict[str, Any]) -> Optional[str]:
-    if image.get("sha256"):
-        return str(image["sha256"])
-    path_str = image.get("path")
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _resolve_image_file(path_str: Optional[str]) -> Optional[Path]:
     if not path_str:
         return None
     try:
         file_path = Path(path_str)
         if file_path.is_file():
-            return hashlib.sha256(file_path.read_bytes()).hexdigest()
+            return file_path
+        if not file_path.is_absolute():
+            candidate = _PROJECT_ROOT / file_path
+            if candidate.is_file():
+                return candidate
     except OSError:
         return None
     return None
+
+
+def _image_content_hash(image: Dict[str, Any]) -> Optional[str]:
+    if image.get("sha256"):
+        return str(image["sha256"])
+    file_path = _resolve_image_file(image.get("path"))
+    if not file_path:
+        return None
+    try:
+        return hashlib.sha256(file_path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=2048)
+def _compute_file_visual_signature(
+    resolved_path: str, file_size: int, mtime_ns: int
+):
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(resolved_path) as img:
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                return None
+            gray = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+            gp = list(gray.getdata())
+            dhash = 0
+            bit = 0
+            for row in range(8):
+                base = row * 9
+                for col in range(8):
+                    if gp[base + col] > gp[base + col + 1]:
+                        dhash |= 1 << bit
+                    bit += 1
+            rgb_img = img.convert("RGB").resize((32, 32), Image.Resampling.BILINEAR)
+            rgb32 = bytes(c for px in rgb_img.getdata() for c in px)
+            return (width, height, width * height, file_size, dhash, rgb32)
+    except Exception:
+        return None
+
+
+def _image_visual_signature(image: Dict[str, Any]):
+    if not isinstance(image, dict):
+        return None
+    file_path = _resolve_image_file(image.get("path"))
+    if not file_path:
+        return None
+    try:
+        st = file_path.stat()
+        return _compute_file_visual_signature(
+            str(file_path.resolve()), st.st_size, st.st_mtime_ns
+        )
+    except OSError:
+        return None
+
+
+def _is_visual_duplicate_signature(sig1, sig2) -> bool:
+    if not sig1 or not sig2:
+        return False
+    w1, h1, _, _, dh1, rgb1 = sig1
+    w2, h2, _, _, dh2, rgb2 = sig2
+    if abs((w1 / h1) - (w2 / h2)) > 0.03:
+        return False
+    if bin(dh1 ^ dh2).count("1") > 4:
+        return False
+    if len(rgb1) != len(rgb2) or not rgb1:
+        return False
+    mae = sum(abs(a - b) for a, b in zip(rgb1, rgb2)) / len(rgb1)
+    return mae <= 4.5
 
 
 def _dedupe_images(
@@ -337,11 +414,12 @@ def _dedupe_images(
     max_images: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     unique_images = []
+    unique_sigs = []
     seen_identities = set()
     seen_hashes = set()
     for image in images:
-        if max_images is not None and len(unique_images) >= max_images:
-            break
+        if not isinstance(image, dict):
+            continue
         identities = [
             value
             for value in (
@@ -358,10 +436,36 @@ def _dedupe_images(
             continue
         if not identities and not content_hash:
             continue
+
+        visual_sig = _image_visual_signature(image)
+        if visual_sig is not None:
+            dup_index = next(
+                (
+                    idx
+                    for idx, existing_sig in enumerate(unique_sigs)
+                    if existing_sig is not None
+                    and _is_visual_duplicate_signature(existing_sig, visual_sig)
+                ),
+                None,
+            )
+            if dup_index is not None:
+                seen_identities.update(identities)
+                if content_hash:
+                    seen_hashes.add(content_hash)
+                old_sig = unique_sigs[dup_index]
+                # Ưu tiên giữ bản ảnh độ phân giải cao hơn (HD từ Photo Viewer thay vì thumbnail)
+                if (visual_sig[2], visual_sig[3]) > (old_sig[2], old_sig[3]):
+                    unique_images[dup_index] = image
+                    unique_sigs[dup_index] = visual_sig
+                continue
+
+        if max_images is not None and len(unique_images) >= max_images:
+            continue
         seen_identities.update(identities)
         if content_hash:
             seen_hashes.add(content_hash)
         unique_images.append(image)
+        unique_sigs.append(visual_sig)
     return unique_images
 
 
