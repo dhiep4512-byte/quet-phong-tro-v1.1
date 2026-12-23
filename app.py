@@ -1377,6 +1377,22 @@ if tab3.open is not False:
                     }
                 }
 
+                doc.addEventListener('click', function(e) {
+                    const td = e.target && e.target.closest ? e.target.closest('#tab3-rooms-table tbody td') : null;
+                    if (!td) return;
+                    const tr = td.parentElement;
+                    if (!tr) return;
+                    if (doc._tab3SelectedRow && doc._tab3SelectedRow !== tr) {
+                        const origBg = doc._tab3SelectedRow.getAttribute('data-orig-bg') || '';
+                        doc._tab3SelectedRow.style.backgroundColor = origBg;
+                    }
+                    if (!tr.hasAttribute('data-orig-bg')) {
+                        tr.setAttribute('data-orig-bg', tr.style.backgroundColor || '');
+                    }
+                    tr.style.backgroundColor = '#dcfce7';
+                    doc._tab3SelectedRow = tr;
+                });
+
                 doc.addEventListener('keydown', function(e) {
                     const active = doc.activeElement;
                     const inInput = active && (
