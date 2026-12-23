@@ -1280,6 +1280,10 @@ if tab3.open is not False:
             + "</tr>"
             for idx, row in enumerate(display_rows)
         )
+        st.caption(
+            "💡 **Hướng dẫn sửa nhanh:** Nhấn phím **`x`** để mở khóa các ô trên bảng • "
+            "Nhấn phím **`Esc`** (khi đang gõ trong ô) rồi nhấn **`s`** để lưu và khóa lại."
+        )
         st.markdown(
             "<div style='overflow-x:auto;border:1px solid #e2e8f0;border-radius:8px;'>"
             "<table id='tab3-rooms-table' style='width:100%;border-collapse:collapse;font-family:sans-serif;'>"
