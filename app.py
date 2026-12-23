@@ -1292,51 +1292,45 @@ if tab3.open is not False:
             "</table></div>",
             unsafe_allow_html=True,
         )
-        with st.container():
-            st.markdown(
-                "<style>div[data-testid='stTextArea']:has(textarea[aria-label='__tab3_edits_payload__']),"
-                "div[data-testid='stButton']:has(button[kind='secondary'][data-testid*='tab3_inline_save_btn'])"
-                "{position:fixed !important;left:-9999px !important;top:-9999px !important;width:1px !important;height:1px !important;overflow:hidden !important;opacity:0 !important;pointer-events:none !important;}</style>",
-                unsafe_allow_html=True,
-            )
-            edits_payload = st.text_area("__tab3_edits_payload__", key="tab3_inline_edits_json", label_visibility="collapsed")
-            if st.button("__tab3_save__", key="tab3_inline_save_btn"):
-                if edits_payload and edits_payload.strip():
-                    try:
-                        changes = json.loads(edits_payload)
-                        col_to_db = {
-                            "Địa Chỉ": "address",
-                            "Quận/Huyện": "district",
-                            "Giá": "price",
-                            "Diện Tích": "area",
-                            "SĐT": "contact_phone",
-                        }
-                        label_to_detail_key = {
-                            v: k for k, v in src.local_processor.LISTING_DETAIL_LABELS.items()
-                        }
-                        for rid_str, col_map in changes.items():
-                            rid = int(rid_str)
-                            rm = src.database.get_room_by_id(rid)
-                            if not rm:
-                                continue
-                            updates = {}
-                            details = dict(rm.get("listing_details") or {})
-                            details_changed = False
-                            for col_name, new_val in col_map.items():
-                                if col_name in col_to_db:
-                                    updates[col_to_db[col_name]] = new_val
-                                elif col_name in label_to_detail_key:
-                                    details[label_to_detail_key[col_name]] = new_val
-                                    details_changed = True
-                            if details_changed:
-                                updates["listing_details"] = details
-                            if updates:
-                                src.database.update_room(rid, updates)
-                        st.cache_data.clear()
-                        st.toast("✅ Đã lưu thay đổi và khóa bảng!", icon="🔒")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Lỗi lưu bảng: {exc}")
+        if "tab3_save" in st.query_params:
+            raw_save = st.query_params.get("tab3_save", "")
+            if raw_save:
+                try:
+                    changes = json.loads(raw_save)
+                    col_to_db = {
+                        "Địa Chỉ": "address",
+                        "Quận/Huyện": "district",
+                        "Giá": "price",
+                        "Diện Tích": "area",
+                        "SĐT": "contact_phone",
+                    }
+                    label_to_detail_key = {
+                        v: k for k, v in src.local_processor.LISTING_DETAIL_LABELS.items()
+                    }
+                    for rid_str, col_map in changes.items():
+                        rid = int(rid_str)
+                        rm = src.database.get_room_by_id(rid)
+                        if not rm:
+                            continue
+                        updates = {}
+                        details = dict(rm.get("listing_details") or {})
+                        details_changed = False
+                        for col_name, new_val in col_map.items():
+                            if col_name in col_to_db:
+                                updates[col_to_db[col_name]] = new_val
+                            elif col_name in label_to_detail_key:
+                                details[label_to_detail_key[col_name]] = new_val
+                                details_changed = True
+                        if details_changed:
+                            updates["listing_details"] = details
+                        if updates:
+                            src.database.update_room(rid, updates)
+                    st.cache_data.clear()
+                    st.toast("✅ Đã lưu thay đổi và khóa bảng!", icon="🔒")
+                except Exception as exc:
+                    st.error(f"Lỗi lưu bảng: {exc}")
+            del st.query_params["tab3_save"]
+            st.rerun()
 
         st.components.v1.html(
             """
@@ -1432,20 +1426,9 @@ if tab3.open is not False:
                         }
                         setEditMode(false);
                         if (Object.keys(changes).length > 0) {
-                            const ta = doc.querySelector('textarea[aria-label="__tab3_edits_payload__"]');
-                            if (ta) {
-                                ta.focus();
-                                const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
-                                setter.call(ta, JSON.stringify(changes));
-                                ta.dispatchEvent(new Event('input', { bubbles: true }));
-                                ta.dispatchEvent(new Event('change', { bubbles: true }));
-                                ta.blur();
-                                setTimeout(() => {
-                                    const btns = Array.from(doc.querySelectorAll('button'));
-                                    const saveBtn = btns.find(b => b.innerText.includes('__tab3_save__'));
-                                    if (saveBtn) saveBtn.click();
-                                }, 250);
-                            }
+                            const url = new URL(window.parent.location.href);
+                            url.searchParams.set('tab3_save', JSON.stringify(changes));
+                            window.parent.location.href = url.toString();
                         }
                     }
                 });
