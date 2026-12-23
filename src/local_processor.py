@@ -1359,14 +1359,44 @@ def _extract_electric_vehicle_rule(raw_text: str) -> str:
     return "Có"
 
 
-def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
-    normalized = _normalize(raw_text)
-    address_number, alley, address_detail = _split_address(address)
+_LISTING_CODE_PREFIX_STOPWORDS = {
+    "hh", "hd", "th", "tr", "km", "pn", "pk", "wc", "ng", "dv", "mg", "dt", "sp", "pccc", "ctv",
+}
+
+
+def _extract_listing_code(normalized: str) -> str:
     code = re.search(
         r"\bma\s*:?\s*([a-z]+\d+(?:[_/-][a-z0-9/_-]+)*)",
         normalized,
         re.IGNORECASE,
     )
+    if code:
+        return code.group(1).upper()
+
+    # Fallback: mã tin đứng độc lập ở phần đầu tin (vd: "Hh50% dẫn +5%.   NVH452",
+    # "🌹50%12th ctv dẫn + 5%     NVH327") mà không có chữ "mã" đứng trước.
+    header_lines = [line.strip() for line in normalized.splitlines() if line.strip()][:4]
+    for line in header_lines:
+        for match in re.finditer(
+            r"\b([a-z]{2,5})(\d{2,}(?:[_/-][a-z0-9/_-]+)*)\b(?!\s*%)",
+            line,
+            re.IGNORECASE,
+        ):
+            prefix = match.group(1).lower()
+            if prefix in _LISTING_CODE_PREFIX_STOPWORDS:
+                continue
+            before = line[: match.start()].rstrip()
+            if re.search(r"\b(?:so|ngo|ngach|hem|tang|phong|nha|toa|lo|khu)\s*$", before):
+                continue
+            return f"{match.group(1)}{match.group(2)}".upper()
+
+    return ""
+
+
+def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
+    normalized = _normalize(raw_text)
+    address_number, alley, address_detail = _split_address(address)
+    listing_code = _extract_listing_code(normalized)
     commission = re.search(r"(\d+)\s*%", raw_text)
     lease = re.search(
         r"(\d{1,2})\s*(?:tháng|thang|th(?![a-zà-ỹ])|t\b)",
@@ -1536,7 +1566,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
                 break
 
     return {
-        "listing_code": code.group(1).upper() if code else "",
+        "listing_code": listing_code,
         "address_number": address_number,
         "alley": alley,
         "address_detail": address_detail,

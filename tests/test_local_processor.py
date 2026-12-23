@@ -817,6 +817,29 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
             res = self.processor.extract_room_info(text)
             self.assertEqual(res["listing_details"]["room_type"], expected)
 
+    def test_extracts_standalone_nv_home_listing_code_without_ma_prefix(self):
+        cases = [
+            (
+                "Hh50% dẫn +5%.   NVH452\n\n🏠 CHO THUÊ PHÒNG FULL ĐỒ\n✅ Địa chỉ số 35 ngõ 192 đường kim giang",
+                "NVH452",
+            ),
+            (
+                "Hi\n🌹50%12th ctv dẫn + 5%     NVH327\n🏠Địa chỉ: số nhà 28D ngõ 32 phố Hạ Yên Quyết",
+                "NVH327",
+            ),
+            (
+                "🌹40% ctv dẫn + 5%           mã NVH229\n🏠Địa chỉ: Số 20 ngõ 262B Nguyễn Trãi, Thanh Xuân",
+                "NVH229",
+            ),
+            (
+                "Hh50%12th dẫn +5%.\n🏠 CHO THUÊ PHÒNG\nĐịa chỉ số 35 ngõ 192 đường kim giang",
+                "",
+            ),
+        ]
+        for text, expected in cases:
+            res = self.processor.extract_room_info(text)
+            self.assertEqual(res["listing_details"]["listing_code"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
