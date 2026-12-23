@@ -1469,6 +1469,15 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
                         fix_price = int(num_only)
 
     electric_fee, _ = _extract_fee(r"điện(?!\s*chung)", raw_text)
+    if not electric_fee:
+        m_elec = re.search(
+            r"(?<!\w)(?<!xe\s)điện(?!\s*(?:chung|thoại|máy|tử|lạnh))\s*:?\s*"
+            r"([\d.,]+\s*(?:k\s*\d{0,3}|đ|d))(?=\s|$|[,.;()\-/])",
+            raw_text,
+            re.IGNORECASE,
+        )
+        if m_elec:
+            electric_fee = _amount_to_vnd(m_elec.group(1))
     water_fee, water_unit = _extract_fee("nước", raw_text)
     internet_fee, _ = _extract_fee(r"(?:mạng|net|wifi|internet)", raw_text)
     common_fee, common_unit = _extract_fee(
