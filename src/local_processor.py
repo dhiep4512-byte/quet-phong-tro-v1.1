@@ -887,6 +887,10 @@ def _extract_district(raw_text: str) -> str:
         ("bac tu liem", "Bắc Từ Liêm"),
         ("ha dong", "Hà Đông"),
         ("tay ho", "Tây Hồ"),
+        ("thanh tri", "Thanh Trì"),
+        ("gia lam", "Gia Lâm"),
+        ("dong anh", "Đông Anh"),
+        ("hoai duc", "Hoài Đức"),
         ("binh thanh", "Bình Thạnh"),
         ("go vap", "Gò Vấp"),
         ("phu nhuan", "Phú Nhuận"),
@@ -1060,14 +1064,14 @@ def _accepts_electric_vehicles(raw_text: str) -> bool:
 def _accepts_foreigners(raw_text: str) -> bool:
     normalized = _normalize(raw_text)
     if re.search(
-        r"\b(?:khong|ko)\s*(?:cho|nhan|cho phep)[^\n,.;]{0,25}?(?:(?:khach|nguoi)\s*)?nuoc ngoai\b",
+        r"\b(?:khong|ko)\s*(?:cho|nhan|cho phep)[^\n,.;]{0,25}?(?:(?:khach|nguoi)\s*)?(?:nuoc|nc)\s*ngoai\b",
         normalized,
     ):
         return False
     return bool(
         re.search(
-            r"\b(nhan khach nuoc ngoai|cho (?:thue )?(?:khach|nguoi) nuoc ngoai|"
-            r"nguoi nuoc ngoai o duoc)\b",
+            r"\b(nhan khach (?:nuoc|nc) ngoai|cho (?:thue )?(?:khach|nguoi) (?:nuoc|nc) ngoai|"
+            r"nguoi (?:nuoc|nc) ngoai o duoc)\b",
             normalized,
         )
     )
@@ -1148,7 +1152,7 @@ def _extract_amount_after(label: str, raw_text: str) -> int:
 def _extract_fee(label: str, raw_text: str) -> Tuple[int, str]:
     match = re.search(
         rf"(?<!\w)(?:{label})\s*:?\s*"
-        r"([\d.,]+\s*(?:k\s*\d{0,3}|đ|d)?)\s*/\s*(?:1\s+)?([^\s,;()\n]+)",
+        r"([\d.,]+\s*(?:k\s*\d{0,3}|đ|d)?)\s*/\s*(?:1\s*)?([^\s,;()\n]+)",
         raw_text,
         re.IGNORECASE,
     )
@@ -1158,11 +1162,12 @@ def _extract_fee(label: str, raw_text: str) -> Tuple[int, str]:
 
 
 def _fee_unit(unit: str) -> str:
-    if unit.casefold().startswith("ng"):
+    norm_unit = _normalize(unit).strip(".")
+    if norm_unit in {"n", "ng", "1n", "1ng", "nguoi"} or norm_unit.startswith("ng"):
         return "người"
-    if unit.casefold() in {"so", "số", "khoi", "khối"}:
+    if norm_unit in {"so", "khoi", "m3"}:
         return "số/khối"
-    if unit.casefold() in {"phong", "phòng"}:
+    if norm_unit in {"phong", "p"}:
         return "phòng"
     return unit
 
@@ -1221,21 +1226,28 @@ def _extract_available_date(raw_text: str) -> str:
         or re.search(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\s*trống", raw_text, re.IGNORECASE)
         or re.search(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", raw_text)
     )
-    if not match:
-        return ""
-    day, month = int(match.group(1)), int(match.group(2))
-    year_text = match.group(3)
-    today = date.today()
-    try:
-        if year_text:
-            year = int(year_text)
-            return date(year + 2000 if year < 100 else year, month, day).isoformat()
-        candidate = date(today.year, month, day)
-        if candidate < today - timedelta(days=60):
-            candidate = date(today.year + 1, month, day)
-        return candidate.isoformat()
-    except ValueError:
-        return ""
+    if match:
+        day, month = int(match.group(1)), int(match.group(2))
+        year_text = match.group(3)
+        today = date.today()
+        try:
+            if year_text:
+                year = int(year_text)
+                return date(year + 2000 if year < 100 else year, month, day).isoformat()
+            candidate = date(today.year, month, day)
+            if candidate < today - timedelta(days=60):
+                candidate = date(today.year + 1, month, day)
+            return candidate.isoformat()
+        except ValueError:
+            return ""
+    normalized = _normalize(raw_text)
+    if re.search(r"\b(?:vao\s+(?:o|duoc)\s+luon|o\s+luon)\b", normalized):
+        return "luôn"
+    if re.search(r"\btrong\s+cuoi\s+thang\b|\bcuoi\s+thang\s+vao\s+o\b", normalized):
+        return "cuối tháng"
+    if re.search(r"\bdang\s+trong\b", normalized):
+        return "trống"
+    return ""
 
 
 def extract_vacant_rooms(raw_text: str) -> str:
@@ -1254,7 +1266,7 @@ def extract_vacant_rooms(raw_text: str) -> str:
         room_codes = re.findall(r"(?<!\w)p?\d{3}(?!\w)", value, re.IGNORECASE)
         if room_codes:
             return ", ".join(dict.fromkeys(code.upper() for code in room_codes))
-        count = re.match(r"\s*(?:còn\s*)?(\d+)\s*(?:phòng|p)\b", value, re.IGNORECASE)
+        count = re.match(r"\s*(?:đang\s+trống|còn|trống)?\s*\(?\s*(\d+)\s*(?:phòng|p)\b", value, re.IGNORECASE)
         if count:
             return f"{count.group(1)}p"
 
@@ -1481,14 +1493,21 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
     water_fee, water_unit = _extract_fee("nước", raw_text)
     internet_fee, _ = _extract_fee(r"(?:mạng|net|wifi|internet)", raw_text)
     common_fee, common_unit = _extract_fee(
-        r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ|dịch vụ|dich vu|dvu|dv)",
+        r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ(?:\s*,\s*vệ sinh(?:\s*,\s*điện chung)?)?|dịch vụ|dich vu|dvu|dv|mg\s*&\s*vs(?:\s*&\s*dvc)?)",
         raw_text,
     )
-    washing_fee, _ = _extract_fee(r"(?:phí\s*)?máy giặt(?:\s*(?:chung|riêng))?", raw_text)
+    washing_fee, _ = _extract_fee(
+        r"(?:(?:phí\s*)?máy giặt(?:\s*[,/&]\s*máy sấy|\s*sấy)?|giặt\s*sấy)(?:\s*(?:chung|riêng))?",
+        raw_text,
+    )
     parking = re.search(
         r"\bxe(?:\s*thứ\s*\d+)?\s*:?\s*([\d.,]+\s*(?:k|đ|d))\s*/\s*(?:xe|tháng)",
         raw_text,
         re.IGNORECASE,
+    )
+    parking_free = re.search(
+        r"\b(?:de\s*xe|gui\s*xe)\s*(?:mien\s*phi|free)\b|\b(?:mien\s*phi|free)\s*(?:de\s*xe|gui\s*xe)\b",
+        normalized,
     )
     motorbike_limit = re.search(
         r"\b(\d+\s*xe\s*(?:máy|mấy))\b|(?:giới hạn|tối đa)[^\n.;]{0,25}?\b(\d+\s*xe(?:\s*(?:máy|mấy))?)\b",
@@ -1507,19 +1526,24 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
     max_people = re.search(r"(?:tối đa|giới hạn)\s*(\d+)\s*người", raw_text, re.IGNORECASE)
     pet_negative = re.search(
         r"\b(?:khong|ko)\s+(?:nhan|cho|duoc|nuoi)[^\n,.;]{0,25}?"
-        r"(?:pet|thu cung|cho|meo)|(?:pet|thu cung|cho|meo)\s*:\s*(?:khong|ko|cam|no)\b|"
-        r"\bcam\s+(?:nuoi\s+)?(?:cho|meo|pet|thu cung)\b",
+        r"(?:pet|thu cung|dong vat|cho|meo)|(?:pet|thu cung|dong vat|cho|meo)\s*:\s*(?:khong|ko|cam|no)\b|"
+        r"\bcam\s+(?:nuoi\s+)?(?:cho|meo|pet|thu cung|dong vat)\b",
         normalized,
     )
     pet_positive = re.search(
-        r"(?:nhan|nuoi|co)\s+(?:pet|thu cung|cho|meo)|"
+        r"(?:nhan|nuoi)\s+(?:pet|thu cung|dong vat|cho|meo)|"
+        r"\bco\s+(?:pet|thu cung|meo)\b|"
+        r"\bco\s+ch[oó]\b|"
         r"(?:pet|thu cung|cho|meo)\s*(?:nho|oke|ok|duoc)",
         normalized,
     )
+    # Tránh nhận nhầm "có chỗ" (có chỗ để xe / có chỗ phơi) thành "có chó"
+    if pet_positive and not re.search(r"pet|thu cung|dong vat|meo|ch[oó]", raw_text, re.IGNORECASE):
+        pet_positive = None
     electric_vehicle = _extract_electric_vehicle_rule(raw_text)
     pccc = "pccc" if re.search(r"\bpccc\b", normalized) else ""
     foreign_negative = re.search(
-        r"\b(?:khong|ko)\s*(?:cho|nhan|cho phep)[^\n,.;]{0,25}?(?:(?:khach|nguoi)\s*)?nuoc ngoai",
+        r"\b(?:khong|ko)\s*(?:cho|nhan|cho phep)[^\n,.;]{0,25}?(?:(?:khach|nguoi)\s*)?(?:nuoc|nc)\s*ngoai",
         normalized,
     )
     foreign_positive = _accepts_foreigners(raw_text)
@@ -1570,7 +1594,11 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         for line in lines:
             clean_line = re.sub(r"^\W+", "", line).strip()
             norm_line = _normalize(clean_line)
-            if re.search(r"\bcach\b[^\n]*\b\d+\s*(?:m|km)\b|\bngo\s+o\s*to\b", norm_line):
+            if re.search(
+                r"\bcach\b[^\n]*\b\d+\s*(?:m|km)\b|\bngo\s+o\s*to\b|"
+                r"\bvi\s+tri\s+ngay\b|\bdoi\s+dien\s+(?:dh|dai\s+hoc|hv|hoc\s+vien|truong|bv|benh\s+vien)\b",
+                norm_line,
+            ):
                 nearby = clean_line
                 break
 
@@ -1585,7 +1613,11 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         "room_type": room_type_value,
         "vacant_rooms": vacant_rooms,
         "available_date": _extract_available_date(raw_text),
-        "elevator": "Có" if re.search(r"thang may|cau thang\s*:\s*may", normalized) else "",
+        "elevator": (
+            "Có"
+            if re.search(r"thang may|cau thang\s*:\s*may", normalized)
+            else ("Không" if re.search(r"thang bo|cau thang\s*:?\s*bo", normalized) else "")
+        ),
         "electric_fee": electric_fee,
         "water_fee": water_fee,
         "water_unit": _fee_unit(water_unit) if water_unit else "",
@@ -1594,7 +1626,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         "common_service_unit": _fee_unit(common_unit) if common_unit else "",
         "washing_machine_fee": washing_fee,
         "washing_machine_type": "/".join(washing_types),
-        "parking_fee": _amount_to_vnd(parking.group(1)) if parking else "",
+        "parking_fee": _amount_to_vnd(parking.group(1)) if parking else (0 if parking_free else ""),
         "motorbike_limit": re.sub(r"\s+", " ", (motorbike_limit.group(1) or motorbike_limit.group(2)).strip()) if motorbike_limit else "",
         "deposit_terms": deposit_terms,
         "max_occupants": (

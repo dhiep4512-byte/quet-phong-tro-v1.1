@@ -852,6 +852,45 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(res["listing_details"]["common_service_fee"], 100000)
         self.assertEqual(res["listing_details"]["common_service_unit"], "người")
 
+    def test_extracts_missed_fields_from_452_471_patterns(self):
+        res_452 = self.processor.extract_room_info(
+            "Mã A244\nĐịa chỉ : số 160 Nguyễn Ngọc Nại - Thanh Xuân\n"
+            "Trống : Đang trống (11 phòng)\nGiá : 4tr8\n"
+            "có chỗ để xe riêng biệt\nKHÔNG nhận khách nước ngoài"
+        )
+        self.assertEqual(res_452["listing_details"]["vacant_rooms"], "11p")
+        self.assertEqual(res_452["listing_details"]["pets"], "")
+        self.assertEqual(res_452["listing_details"]["foreign_guests"], "Không nhận")
+
+        res_454 = self.processor.extract_room_info(
+            "Địa chỉ : 30 ngõ 118 Tân Triều - Thanh Trì\nGiá : 3tr8\nCầu thang : bộ"
+        )
+        self.assertEqual(res_454["district"], "Thanh Trì")
+        self.assertEqual(res_454["listing_details"]["elevator"], "Không")
+
+        res_461 = self.processor.extract_room_info(
+            "Địa chỉ: Số 20 ngõ 262B Nguyễn Trãi, Thanh Xuân\nGiá 5tr5\n"
+            "Giặt sấy 100k/ng\nNhận khách nc ngoài và hd ngắn hạn"
+        )
+        self.assertEqual(res_461["listing_details"]["washing_machine_fee"], 100000)
+        self.assertEqual(res_461["listing_details"]["foreign_guests"], "Có")
+
+        res_465 = self.processor.extract_room_info(
+            "Vị trí số 23 ngõ 17 phú kiều\n"
+            "vị trí ngay trường dh công nghệ đông Á ,FPT\n"
+            "để xe miễn phí\n+ MG & Vs 80k/N\nGiá 2tr vào ở luôn"
+        )
+        self.assertEqual(res_465["listing_details"]["common_service_fee"], 80000)
+        self.assertEqual(res_465["listing_details"]["common_service_unit"], "người")
+        self.assertEqual(res_465["listing_details"]["parking_fee"], 0)
+        self.assertEqual(res_465["listing_details"]["available_date"], "luôn")
+        self.assertIn("đông Á", res_465["listing_details"]["nearby"])
+
+        res_469 = self.processor.extract_room_info(
+            "Địa chỉ: Nhà số 599 Thụy Khuê\nKhông nuôi động vật."
+        )
+        self.assertEqual(res_469["listing_details"]["pets"], "Không")
+
 
 if __name__ == "__main__":
     unittest.main()
