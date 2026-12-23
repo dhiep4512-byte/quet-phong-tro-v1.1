@@ -28,8 +28,7 @@ SHEET_COLUMNS = [
     ("Điện (đồng)", "electric_fee"),
     ("Nước", "water"),
     ("Mạng (đồng)", "internet_fee"),
-    ("Dịch vụ chung (đồng)", "common_service_fee"),
-    ("Đơn vị dịch vụ chung", "common_service_unit"),
+    ("Dịch vụ chung", "common_service"),
     ("Phí máy giặt (đồng)", "washing_machine_fee"),
     ("Máy giặt chung/riêng", "washing_machine_type"),
     ("Phí gửi xe (đồng)", "parking_fee"),
@@ -57,8 +56,7 @@ STUDIO_SHEET_COLUMNS = [
     ("Điện (đồng)", "electric_fee"),
     ("Nước", "water"),
     ("Mạng (đồng)", "internet_fee"),
-    ("Dịch vụ chung (đồng)", "common_service_fee"),
-    ("Đơn vị dịch vụ chung", "common_service_unit"),
+    ("Dịch vụ chung", "common_service"),
     ("Tiền cọc", "deposit_terms"),
     ("Số người tối đa", "max_occupants"),
     ("Thú cưng", "pets"),
@@ -156,6 +154,12 @@ def _fee_to_k(value: Any) -> Any:
     return num
 
 
+_COMBINED_FEE_UNIT_FIELDS = {
+    "water": ("water_fee", "water_unit"),
+    "common_service": ("common_service_fee", "common_service_unit"),
+}
+
+
 def _extract_room_column_value(
     room_data: Dict[str, Any],
     field: str,
@@ -179,15 +183,16 @@ def _extract_room_column_value(
             return raw_dt
     if field in ("id", "group_name", "address", "district"):
         return room_data.get(field, "")
-    if field == "water":
-        water_fee = details.get("water_fee", "")
-        water_unit = str(details.get("water_unit") or "").strip()
-        if water_fee not in ("", None) or water_unit:
-            fee_display = str(_fee_to_k(water_fee)).strip() if water_fee not in ("", None) else ""
-            if fee_display and water_unit:
-                return f"{fee_display}/{water_unit}"
-            return fee_display or water_unit
-        return details.get("water", "")
+    if field in _COMBINED_FEE_UNIT_FIELDS:
+        fee_key, unit_key = _COMBINED_FEE_UNIT_FIELDS[field]
+        fee_val = details.get(fee_key, "")
+        unit_val = str(details.get(unit_key) or "").strip()
+        if fee_val not in ("", None) or unit_val:
+            fee_display = str(_fee_to_k(fee_val)).strip() if fee_val not in ("", None) else ""
+            if fee_display and unit_val:
+                return f"{fee_display}/{unit_val}"
+            return fee_display or unit_val
+        return details.get(field, "")
     val = details.get(field, "")
     if field in _FEE_FIELDS:
         return _fee_to_k(val)

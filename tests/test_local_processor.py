@@ -907,6 +907,19 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         )
         self.assertEqual(res["listing_details"]["water"], "100000/người")
 
+    def test_merges_common_service_fee_and_unit_into_common_service_column(self):
+        from src.local_processor import LISTING_DETAIL_LABELS, format_fee_with_unit
+
+        self.assertEqual(LISTING_DETAIL_LABELS.get("common_service"), "Dịch vụ chung")
+        self.assertNotIn("common_service_fee", LISTING_DETAIL_LABELS)
+        self.assertNotIn("common_service_unit", LISTING_DETAIL_LABELS)
+        self.assertEqual(format_fee_with_unit(150000, "người"), "150000/người")
+
+        res = self.processor.extract_room_info(
+            "Địa chỉ: 123 Cầu Giấy\nGiá 4tr\nDịch vụ chung 150k/người"
+        )
+        self.assertEqual(res["listing_details"]["common_service"], "150000/người")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1035,6 +1035,7 @@ if tab2.open is not False:
                         "water_fee",             # Nước (đồng)
                         "water_unit",            # Đơn vị nước
                         "internet_fee",          # Mạng (đồng)
+                        "common_service",        # Dịch vụ chung
                         "common_service_fee",    # Dịch vụ chung (đồng)
                         "common_service_unit",   # Đơn vị dịch vụ chung
                         "washing_machine_fee",   # Phí máy giặt (đồng)
@@ -1103,13 +1104,17 @@ def get_cached_table_data(limit: int = 100, scan_session_id: int = None) -> list
             display_details["vacant_rooms"] = (
                 src.local_processor.extract_vacant_rooms(rm.get("original_text", ""))
             )
-        if "water" not in display_details:
-            computed_water = src.local_processor.format_water(
-                display_details.get("water_fee", ""),
-                display_details.get("water_unit", ""),
-            )
-            if computed_water:
-                display_details["water"] = computed_water
+        for combined_key, (fee_key, unit_key) in (
+            ("water", ("water_fee", "water_unit")),
+            ("common_service", ("common_service_fee", "common_service_unit")),
+        ):
+            if combined_key not in display_details:
+                computed_val = src.local_processor.format_fee_with_unit(
+                    display_details.get(fee_key, ""),
+                    display_details.get(unit_key, ""),
+                )
+                if computed_val:
+                    display_details[combined_key] = computed_val
         row = {
             "ID": rm["id"],
             "Thời Gian": src.database.format_vietnam_datetime(
@@ -1390,7 +1395,7 @@ if tab4.open is not False:
             """)
 
         st.markdown("#### ✍️ Google Sheets & Google Drive - Studio Biên Tập & Duyệt Bài Đăng (Tab 2)")
-        st.caption("Bảng tính riêng cho Studio (23 cột: ID, Thời Gian, Ngõ, Địa chỉ chữ, Quận/Huyện, Loại phòng, Giá, Diện Tích, Thang máy, Điện (đồng), Nước, Mạng (đồng), Dịch vụ chung (đồng), Đơn vị dịch vụ chung, Tiền cọc, Số người tối đa, Thú cưng, Xe điện, PCCC, Gần, Khách nước ngoài, [cột 22 trống], Link Ảnh Drive) và tự động tải ảnh lên Google Drive.")
+        st.caption("Bảng tính riêng cho Studio (22 cột: ID, Thời Gian, Ngõ, Địa chỉ chữ, Quận/Huyện, Loại phòng, Giá, Diện Tích, Thang máy, Điện (đồng), Nước, Mạng (đồng), Dịch vụ chung, Tiền cọc, Số người tối đa, Thú cưng, Xe điện, PCCC, Gần, Khách nước ngoài, [cột 21 trống], Link Ảnh Drive) và tự động tải ảnh lên Google Drive.")
         f_studio_sheets_webhook = st.text_input("Studio Apps Script Webhook URL:", value=config.get("studio_google_sheets_webhook_url", ""), placeholder="https://script.google.com/macros/s/.../exec")
         f_studio_sheets_token = st.text_input("Mã bí mật Webhook Studio:", value=config.get("studio_google_sheets_webhook_token", ""), type="password", help="Dùng cùng một chuỗi ngẫu nhiên dài trong Apps Script của Studio và ô này.")
         f_studio_drive_folder_id = st.text_input("ID Thư mục Google Drive gốc (Tùy chọn):", value=config.get("studio_google_drive_folder_id", ""), placeholder="VD: 1AbCdeFgHiJkLmNoPqRsTuVwXyZ (để trống sẽ tự tạo thư mục AnhPhongTro_Studio)")

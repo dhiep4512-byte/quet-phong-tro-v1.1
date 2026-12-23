@@ -20,8 +20,7 @@ LISTING_DETAIL_LABELS = {
     "electric_fee": "Điện (đồng)",
     "water": "Nước",
     "internet_fee": "Mạng (đồng)",
-    "common_service_fee": "Dịch vụ chung (đồng)",
-    "common_service_unit": "Đơn vị dịch vụ chung",
+    "common_service": "Dịch vụ chung",
     "washing_machine_fee": "Phí máy giặt (đồng)",
     "washing_machine_type": "Máy giặt chung/riêng",
     "parking_fee": "Phí gửi xe (đồng)",
@@ -36,13 +35,18 @@ LISTING_DETAIL_LABELS = {
 }
 
 
-def format_water(water_fee: Any, water_unit: str = "") -> str:
-    """Gộp giá nước và đơn vị nước thành 1 chuỗi hiển thị cho cột Nước."""
-    fee_str = "" if water_fee in ("", None) else str(water_fee).strip()
-    unit_str = str(water_unit or "").strip()
+def format_fee_with_unit(fee: Any, unit: str = "") -> str:
+    """Gộp giá phí và đơn vị thành 1 chuỗi hiển thị."""
+    fee_str = "" if fee in ("", None) else str(fee).strip()
+    unit_str = str(unit or "").strip()
     if fee_str and unit_str:
         return f"{fee_str}/{unit_str}"
     return fee_str or unit_str
+
+
+def format_water(water_fee: Any, water_unit: str = "") -> str:
+    """Gộp giá nước và đơn vị nước thành 1 chuỗi hiển thị cho cột Nước."""
+    return format_fee_with_unit(water_fee, water_unit)
 
 
 def _normalize(text: str) -> str:
@@ -1505,6 +1509,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ(?:\s*,\s*vệ sinh(?:\s*,\s*điện chung)?)?|dịch vụ|dich vu|dvu|dv|mg\s*&\s*vs(?:\s*&\s*dvc)?)",
         raw_text,
     )
+    normalized_common_unit = _fee_unit(common_unit) if common_unit else ""
     washing_fee, _ = _extract_fee(
         r"(?:(?:phí\s*)?máy giặt(?:\s*[,/&]\s*máy sấy|\s*sấy)?|giặt\s*sấy)(?:\s*(?:chung|riêng))?",
         raw_text,
@@ -1632,8 +1637,9 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         "water_fee": water_fee,
         "water_unit": normalized_water_unit,
         "internet_fee": internet_fee,
+        "common_service": format_fee_with_unit(common_fee, normalized_common_unit),
         "common_service_fee": common_fee,
-        "common_service_unit": _fee_unit(common_unit) if common_unit else "",
+        "common_service_unit": normalized_common_unit,
         "washing_machine_fee": washing_fee,
         "washing_machine_type": "/".join(washing_types),
         "parking_fee": _amount_to_vnd(parking.group(1)) if parking else (0 if parking_free else ""),
