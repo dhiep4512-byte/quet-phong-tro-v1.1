@@ -1373,16 +1373,23 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         raw_text,
         re.IGNORECASE,
     )
-    room_type = re.search(r"\b(studio|ccmn|duplex|\d+n\d+k)\b", normalized)
-    if room_type:
-        room_type_value = room_type.group(1).upper()
+    nk_match = re.search(
+        r"\b(?P<n>\d+)\s*(?:n|ngu|pn)\s*(?P<k>\d+)\s*(?:k|khach|pk)\b",
+        normalized,
+    )
+    if nk_match:
+        room_type_value = f"{nk_match.group('n')}N{nk_match.group('k')}K"
     else:
-        room_type = re.search(
-            r"(?:loại phòng|mô tả)\s*:?\s*([^\n,;]+)",
-            raw_text,
-            re.IGNORECASE,
-        )
-        room_type_value = room_type.group(1).strip() if room_type else ""
+        room_type = re.search(r"\b(studio|ccmn|duplex)\b", normalized)
+        if room_type:
+            room_type_value = room_type.group(1).upper()
+        else:
+            room_type = re.search(
+                r"(?:loại phòng|mô tả)\s*:?\s*([^\n,;]+)",
+                raw_text,
+                re.IGNORECASE,
+            )
+            room_type_value = room_type.group(1).strip() if room_type else ""
 
     vacant_rooms = extract_vacant_rooms(raw_text)
     extracted_price = _extract_price(raw_text)

@@ -806,6 +806,16 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(res["price"], "9.6 triệu/tháng, 4.8 triệu/tháng")
         self.assertEqual(res["listing_details"]["nearby"], "Ngõ ô tô đỗ, cách bãi xe ô tô 300m.")
         self.assertEqual(res["listing_details"]["vacant_rooms"], "2")
+        self.assertEqual(res["listing_details"]["room_type"], "3N1K")
+
+    def test_room_type_ngu_khach_normalized_to_nk(self):
+        for text, expected in [
+            ("Phòng 2 ngủ 1 khách giá 6tr", "2N1K"),
+            ("Phòng 2n1k giá 6tr", "2N1K"),
+            ("Phòng 3 ngủ 1 khách giá 9tr", "3N1K"),
+        ]:
+            res = self.processor.extract_room_info(text)
+            self.assertEqual(res["listing_details"]["room_type"], expected)
 
 
 if __name__ == "__main__":
