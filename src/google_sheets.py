@@ -132,6 +132,32 @@ def _normalize_drive_folder_id(value: str) -> str:
     return cleaned
 
 
+_FEE_FIELDS = {
+    "electric_fee",
+    "water_fee",
+    "internet_fee",
+    "common_service_fee",
+    "washing_machine_fee",
+    "parking_fee",
+}
+
+
+def _fee_to_k(value: Any) -> Any:
+    if value in ("", None):
+        return ""
+    if isinstance(value, bool):
+        return value
+    try:
+        num = int(Decimal(str(value).strip()))
+    except (InvalidOperation, ValueError):
+        return value
+    if num >= 1000 and num % 100 == 0:
+        if num % 1000 == 0:
+            return f"{num // 1000}k"
+        return f"{num / 1000:g}k"
+    return num
+
+
 def _extract_room_column_value(
     room_data: Dict[str, Any],
     field: str,
@@ -155,7 +181,10 @@ def _extract_room_column_value(
             return raw_dt
     if field in ("id", "group_name", "address", "district"):
         return room_data.get(field, "")
-    return details.get(field, "")
+    val = details.get(field, "")
+    if field in _FEE_FIELDS:
+        return _fee_to_k(val)
+    return val
 
 
 def _build_sheet_row(
