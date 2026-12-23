@@ -782,6 +782,31 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(res["listing_details"]["motorbike_limit"], "3 xe")
         self.assertEqual(res["listing_details"]["electric_vehicles"], "Có (150k/xe)")
 
+    def test_id_470_multi_price_nearby_and_vacant_rooms(self):
+        msg = (
+            "Mã M19\n\n"
+            "🌷 40% HĐ 12TH\n\n"
+            "🏠 Địa chỉ: Nhà số 35 ngõ 273 Cổ Nhuế\n\n"
+            "⏳ Vào được luôn.\n\n"
+            "― Phường - Xã / Quận - Huyện: Cổ Nhuế 2 / Bắc Từ Liêm\n\n"
+            "💳 Giá:\n\n"
+            "― 9tr6: Duplex 3 ngủ 1 khách 1 wc (60m2)\n"
+            "― 4tr8: P304 (studio, 25m2)\n\n"
+            "✧ Thang máy.\n"
+            "✧ Nội thất: Giường, tủ quần áo, tủ bếp trên dưới, điều hòa, nóng lạnh, tủ lạnh, máy giặt, bếp từ, hút mùi.\n"
+            "✧ Dịch vụ: Điện 4k/số, nước 120k/người, internet 80k/người, dịch vụ chung 150k/người.\n\n"
+            "🛑 Lưu ý:\n\n"
+            "▸ Thanh toán 01 tháng, cọc 01 tháng. Ký hợp đồng 12 tháng.\n"
+            "▸ Giới hạn 6 người, 3 xe máy đối với phòng 2 ngủ và phòng 3 ngủ. Giới hạn 4 người, 2 xe máy đối với phòng 1 ngủ và phòng studio.\n"
+            "▸ Có nhận xe điện, phí sạc xe điện 200k/tháng.\n"
+            "▸ Không nuôi động vật. Không nhận khách nước ngoài.\n"
+            "▸ Ngõ ô tô đỗ, cách bãi xe ô tô 300m."
+        )
+        res = self.processor.extract_room_info(msg)
+        self.assertEqual(res["price"], "9.6 triệu/tháng, 4.8 triệu/tháng")
+        self.assertEqual(res["listing_details"]["nearby"], "Ngõ ô tô đỗ, cách bãi xe ô tô 300m.")
+        self.assertEqual(res["listing_details"]["vacant_rooms"], "2")
+
 
 if __name__ == "__main__":
     unittest.main()

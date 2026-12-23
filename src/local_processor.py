@@ -598,12 +598,41 @@ def _extract_price(raw_text: str) -> str:
         re.IGNORECASE,
     )
     lines = raw_text.splitlines()
+    in_price_section = False
+    price_section_lines = []
+    for line in lines:
+        norm = _normalize(line)
+        if re.match(r"^\W*(?:gia|price)\b\s*:?\s*$", norm):
+            in_price_section = True
+            price_section_lines.append(line)
+            continue
+        if in_price_section:
+            if not line.strip():
+                continue
+            if re.match(
+                r"^\W*(?:noi that|dich vu|luu y|thanh toan|coc|hop dong|thang may|vi tri|dia chi|tien ich|mo ta)\b",
+                norm,
+            ) or re.match(r"^[✧🛑🏠📍✨🛵📅✅🚩📌🏆⭐]", line.strip()):
+                in_price_section = False
+            else:
+                price_section_lines.append(line)
+
     price_lines = [
         line
         for line in lines
-        if re.search(r"\b(gia|price|cho thue|thue)\b", _normalize(line))
+        if line in price_section_lines
+        or re.search(r"\b(gia|price|cho thue|thue)\b", _normalize(line))
     ]
     other_lines = [line for line in lines if line not in price_lines]
+
+    found_prices: List[str] = []
+
+    def _add_price(amt: Decimal) -> None:
+        if amt >= Decimal("500000"):
+            formatted = _format_price(amt)
+            if formatted not in found_prices:
+                found_prices.append(formatted)
+
     for line in price_lines + other_lines:
         normalized_line = _normalize(line)
         if line not in price_lines and re.search(
@@ -614,9 +643,10 @@ def _extract_price(raw_text: str) -> str:
         # Ưu tiên số tiền dạng đầy đủ (ví dụ 6.200.000 đ) trước trên dòng chứa giá
         match_amount = amount_pattern.search(line)
         if match_amount:
-            amt = _parse_number(match_amount.group(1))
-            if amt >= Decimal("500000"):
-                return _format_price(amt)
+            _add_price(_parse_number(match_amount.group(1)))
+            if line not in price_lines and found_prices:
+                return ", ".join(found_prices)
+            continue
 
         for match in unit_pattern.finditer(normalized_line):
             # Bỏ qua nếu là tiền điện, nước, dịch vụ lẻ
@@ -634,9 +664,12 @@ def _extract_price(raw_text: str) -> str:
                 if unit in {"trieu", "tr"}
                 else Decimal("1000")
             )
-            total = amount * multiplier
-            if total >= Decimal("500000"):
-                return _format_price(total)
+            _add_price(amount * multiplier)
+        if line not in price_lines and found_prices:
+            return ", ".join(found_prices)
+
+    if found_prices:
+        return ", ".join(found_prices)
 
     for line in lines:
         normalized_line = _normalize(line)
@@ -1352,6 +1385,12 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         room_type_value = room_type.group(1).strip() if room_type else ""
 
     vacant_rooms = extract_vacant_rooms(raw_text)
+    extracted_price = _extract_price(raw_text)
+    if extracted_price and ", " in extracted_price:
+        distinct_prices = [p.strip() for p in extracted_price.split(",") if p.strip()]
+        existing_rooms = [r.strip() for r in vacant_rooms.split(",") if r.strip()] if vacant_rooms else []
+        if len(distinct_prices) >= 2 and len(existing_rooms) < len(distinct_prices):
+            vacant_rooms = str(len(distinct_prices))
 
     fix_price = _extract_amount_after("fix", raw_text)
     if not fix_price:
@@ -1480,6 +1519,14 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
                 next_index += 1
             nearby = "; ".join(items)
             break
+
+    if not nearby:
+        for line in lines:
+            clean_line = re.sub(r"^\W+", "", line).strip()
+            norm_line = _normalize(clean_line)
+            if re.search(r"\bcach\b[^\n]*\b\d+\s*(?:m|km)\b|\bngo\s+o\s*to\b", norm_line):
+                nearby = clean_line
+                break
 
     return {
         "listing_code": code.group(1).upper() if code else "",
