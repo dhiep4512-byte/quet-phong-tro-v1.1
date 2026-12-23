@@ -1481,7 +1481,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
     water_fee, water_unit = _extract_fee("nước", raw_text)
     internet_fee, _ = _extract_fee(r"(?:mạng|net|wifi|internet)", raw_text)
     common_fee, common_unit = _extract_fee(
-        r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ|dịch vụ|dich vu|dv)",
+        r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ|dịch vụ|dich vu|dvu|dv)",
         raw_text,
     )
     washing_fee, _ = _extract_fee(r"(?:phí\s*)?máy giặt(?:\s*(?:chung|riêng))?", raw_text)

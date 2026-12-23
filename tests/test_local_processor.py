@@ -845,6 +845,13 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
             res = self.processor.extract_room_info(text)
             self.assertEqual(res["listing_details"]["listing_code"], expected)
 
+    def test_extracts_common_service_fee_with_dvu_prefix(self):
+        res = self.processor.extract_room_info(
+            "Phòng trọ Cầu Giấy\nGiá 4tr\nDvu 100k/người"
+        )
+        self.assertEqual(res["listing_details"]["common_service_fee"], 100000)
+        self.assertEqual(res["listing_details"]["common_service_unit"], "người")
+
 
 if __name__ == "__main__":
     unittest.main()
