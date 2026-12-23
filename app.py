@@ -1158,13 +1158,6 @@ def get_cached_table_data(limit: int = 100, scan_session_id: int = None) -> list
                 "available_date",
             }
         })
-        district = rm.get("district")
-        if district:
-            price = rm.get("price") or "giá liên hệ"
-            row["Tiêu Đề"] = f"Phòng trọ cho thuê tại {district} - {price}"
-        else:
-            row["Tiêu Đề"] = "Cho thuê phòng trọ"
-        row["SĐT"] = rm.get("contact_phone", "")
         row["Đã Sheet"] = "✅" if rm.get("sheets_synced") else "❌"
         table_data.append(row)
     return table_data
@@ -1287,7 +1280,7 @@ if tab3.open is not False:
             f"{html.escape(header)}</th>"
             for header in headers
         )
-        readonly_cols = {"ID", "Thời Gian", "Nhóm Zalo", "Đã Sheet", "Tiêu Đề"}
+        readonly_cols = {"ID", "Thời Gian", "Nhóm Zalo", "Đã Sheet"}
         rows_html = "".join(
             f"<tr style='background:{'#ffffff' if idx % 2 == 0 else '#f8fafc'};'>"
             + "".join(
@@ -1324,7 +1317,6 @@ if tab3.open is not False:
                         "Quận/Huyện": "district",
                         "Giá": "price",
                         "Diện Tích": "area",
-                        "SĐT": "contact_phone",
                     }
                     label_to_detail_key = {
                         v: k for k, v in src.local_processor.LISTING_DETAIL_LABELS.items()
