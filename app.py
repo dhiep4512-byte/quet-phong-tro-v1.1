@@ -1364,7 +1364,7 @@ if tab4.open is not False:
     
     with st.form("settings_form"):
         st.markdown("### 1. 🧩 Bóc Tách Cục Bộ")
-        st.caption("Bóc tách tin và tạo caption trên máy bằng quy tắc, không cần API hay kết nối Gemini.")
+        st.caption("Bóc tách tin trên máy bằng quy tắc, không cần API hay kết nối Gemini.")
 
         st.markdown("### 2. 📊 Cấu Hình Google Sheets & Google Drive")
         st.markdown("#### 📋 Google Sheets - Dữ Liệu Phòng Trọ (Tab 3)")

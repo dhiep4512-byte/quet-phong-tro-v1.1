@@ -73,6 +73,9 @@ class ProcessSingleMessageTests(unittest.TestCase):
 
         self.assertTrue(result["success"])
         self.assertEqual(result["room_info"]["title"], "Phòng cho thuê")
+        self.assertEqual(result["fb_caption"], "")
+        self.assertEqual(result["threads_caption"], "")
+        ai.generate_social_posts.assert_not_called()
         self.assertFalse(duplicate_result["success"])
         self.assertIn("đã tồn tại", duplicate_result["message"])
         self.assertEqual(ai.extract_room_info.call_count, 1)

@@ -172,12 +172,9 @@ def process_single_message(raw_text: str, group_name: str = "Thủ công", sende
     except Exception as e:
         return {"success": False, "message": f"Lỗi bóc tách dữ liệu: {str(e)}"}
 
-    # 3. Tạo bài viết Facebook & Threads bằng mẫu cục bộ
     override_phone = config.get("contact_phone_override", "")
-    fb_caption, threads_caption = processor.generate_social_posts(
-        room_info,
-        custom_phone=override_phone,
-    )
+    fb_caption = ""
+    threads_caption = ""
 
     is_repost = bool(
         is_repost_hint
