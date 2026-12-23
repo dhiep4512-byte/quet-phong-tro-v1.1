@@ -891,6 +891,22 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         )
         self.assertEqual(res_469["listing_details"]["pets"], "Không")
 
+    def test_merges_water_fee_and_unit_into_water_column(self):
+        from src.local_processor import LISTING_DETAIL_LABELS, format_water
+
+        self.assertEqual(LISTING_DETAIL_LABELS.get("water"), "Nước")
+        self.assertNotIn("water_fee", LISTING_DETAIL_LABELS)
+        self.assertNotIn("water_unit", LISTING_DETAIL_LABELS)
+        self.assertEqual(format_water(100000, "người"), "100000/người")
+        self.assertEqual(format_water(35000, ""), "35000")
+        self.assertEqual(format_water("", "số/khối"), "số/khối")
+        self.assertEqual(format_water("", ""), "")
+
+        res = self.processor.extract_room_info(
+            "Địa chỉ: 123 Cầu Giấy\nGiá 4tr\nNước 100k/người"
+        )
+        self.assertEqual(res["listing_details"]["water"], "100000/người")
+
 
 if __name__ == "__main__":
     unittest.main()

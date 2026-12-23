@@ -26,8 +26,7 @@ SHEET_COLUMNS = [
     ("Hợp đồng (tháng)", "lease_months"),
     ("Thang máy", "elevator"),
     ("Điện (đồng)", "electric_fee"),
-    ("Nước (đồng)", "water_fee"),
-    ("Đơn vị nước", "water_unit"),
+    ("Nước", "water"),
     ("Mạng (đồng)", "internet_fee"),
     ("Dịch vụ chung (đồng)", "common_service_fee"),
     ("Đơn vị dịch vụ chung", "common_service_unit"),
@@ -56,8 +55,7 @@ STUDIO_SHEET_COLUMNS = [
     ("Diện Tích", "area"),
     ("Thang máy", "elevator"),
     ("Điện (đồng)", "electric_fee"),
-    ("Nước (đồng)", "water_fee"),
-    ("Đơn vị nước", "water_unit"),
+    ("Nước", "water"),
     ("Mạng (đồng)", "internet_fee"),
     ("Dịch vụ chung (đồng)", "common_service_fee"),
     ("Đơn vị dịch vụ chung", "common_service_unit"),
@@ -181,6 +179,15 @@ def _extract_room_column_value(
             return raw_dt
     if field in ("id", "group_name", "address", "district"):
         return room_data.get(field, "")
+    if field == "water":
+        water_fee = details.get("water_fee", "")
+        water_unit = str(details.get("water_unit") or "").strip()
+        if water_fee not in ("", None) or water_unit:
+            fee_display = str(_fee_to_k(water_fee)).strip() if water_fee not in ("", None) else ""
+            if fee_display and water_unit:
+                return f"{fee_display}/{water_unit}"
+            return fee_display or water_unit
+        return details.get("water", "")
     val = details.get(field, "")
     if field in _FEE_FIELDS:
         return _fee_to_k(val)

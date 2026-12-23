@@ -18,8 +18,7 @@ LISTING_DETAIL_LABELS = {
     "available_date": "Ngày vào ở",
     "elevator": "Thang máy",
     "electric_fee": "Điện (đồng)",
-    "water_fee": "Nước (đồng)",
-    "water_unit": "Đơn vị nước",
+    "water": "Nước",
     "internet_fee": "Mạng (đồng)",
     "common_service_fee": "Dịch vụ chung (đồng)",
     "common_service_unit": "Đơn vị dịch vụ chung",
@@ -35,6 +34,15 @@ LISTING_DETAIL_LABELS = {
     "nearby": "Gần",
     "foreign_guests": "Khách nước ngoài",
 }
+
+
+def format_water(water_fee: Any, water_unit: str = "") -> str:
+    """Gộp giá nước và đơn vị nước thành 1 chuỗi hiển thị cho cột Nước."""
+    fee_str = "" if water_fee in ("", None) else str(water_fee).strip()
+    unit_str = str(water_unit or "").strip()
+    if fee_str and unit_str:
+        return f"{fee_str}/{unit_str}"
+    return fee_str or unit_str
 
 
 def _normalize(text: str) -> str:
@@ -1491,6 +1499,7 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         if m_elec:
             electric_fee = _amount_to_vnd(m_elec.group(1))
     water_fee, water_unit = _extract_fee("nước", raw_text)
+    normalized_water_unit = _fee_unit(water_unit) if water_unit else ""
     internet_fee, _ = _extract_fee(r"(?:mạng|net|wifi|internet)", raw_text)
     common_fee, common_unit = _extract_fee(
         r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ(?:\s*,\s*vệ sinh(?:\s*,\s*điện chung)?)?|dịch vụ|dich vu|dvu|dv|mg\s*&\s*vs(?:\s*&\s*dvc)?)",
@@ -1619,8 +1628,9 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
             else ("Không" if re.search(r"thang bo|cau thang\s*:?\s*bo", normalized) else "")
         ),
         "electric_fee": electric_fee,
+        "water": format_water(water_fee, normalized_water_unit),
         "water_fee": water_fee,
-        "water_unit": _fee_unit(water_unit) if water_unit else "",
+        "water_unit": normalized_water_unit,
         "internet_fee": internet_fee,
         "common_service_fee": common_fee,
         "common_service_unit": _fee_unit(common_unit) if common_unit else "",
