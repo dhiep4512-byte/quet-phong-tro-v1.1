@@ -1254,9 +1254,9 @@ def extract_vacant_rooms(raw_text: str) -> str:
         room_codes = re.findall(r"(?<!\w)p?\d{3}(?!\w)", value, re.IGNORECASE)
         if room_codes:
             return ", ".join(dict.fromkeys(code.upper() for code in room_codes))
-        count = re.fullmatch(r"\s*(?:còn\s*)?(\d+)\s*(?:phòng|p)\s*", value, re.IGNORECASE)
+        count = re.match(r"\s*(?:còn\s*)?(\d+)\s*(?:phòng|p)\b", value, re.IGNORECASE)
         if count:
-            return f"{count.group(1)} phòng"
+            return f"{count.group(1)}p"
 
     # Tìm danh sách số phòng dạng: 👉604, 504 hoặc 604, 504 giá ...
     room_list_match = re.search(
