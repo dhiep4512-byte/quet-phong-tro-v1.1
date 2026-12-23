@@ -1266,10 +1266,14 @@ if tab3.open is not False:
             f"{html.escape(header)}</th>"
             for header in headers
         )
+        readonly_cols = {"ID", "Thời Gian", "Nhóm Zalo", "Đã Sheet"}
         rows_html = "".join(
             f"<tr style='background:{'#ffffff' if idx % 2 == 0 else '#f8fafc'};'>"
             + "".join(
-                f"<td style='padding:8px 10px;border-top:1px solid #e2e8f0;color:#1e293b;font-size:13px;{'min-width:360px;' if header == 'Gần' else ''}'>"
+                f"<td data-room-id='{html.escape(str(row['ID']))}' data-col='{html.escape(header)}' "
+                f"data-editable='{'false' if header in readonly_cols else 'true'}' "
+                f"data-orig='{html.escape(str(row[header]))}' "
+                f"style='padding:8px 10px;border-top:1px solid #e2e8f0;color:#1e293b;font-size:13px;{'min-width:360px;' if header == 'Gần' else ''}'>"
                 f"{html.escape(str(row[header]))}</td>"
                 for header in headers
             )
@@ -1278,11 +1282,154 @@ if tab3.open is not False:
         )
         st.markdown(
             "<div style='overflow-x:auto;border:1px solid #e2e8f0;border-radius:8px;'>"
-            "<table style='width:100%;border-collapse:collapse;font-family:sans-serif;'>"
+            "<table id='tab3-rooms-table' style='width:100%;border-collapse:collapse;font-family:sans-serif;'>"
             f"<thead><tr>{header_html}</tr></thead>"
             f"<tbody>{rows_html}</tbody>"
             "</table></div>",
             unsafe_allow_html=True,
+        )
+        with st.container():
+            st.markdown(
+                "<style>div[data-testid='stTextArea']:has(textarea[aria-label='__tab3_edits_payload__']),"
+                "div[data-testid='stButton']:has(button[kind='secondary'][data-testid*='tab3_inline_save_btn'])"
+                "{display:none !important;}</style>",
+                unsafe_allow_html=True,
+            )
+            edits_payload = st.text_area("__tab3_edits_payload__", key="tab3_inline_edits_json", label_visibility="collapsed")
+            if st.button("__tab3_save__", key="tab3_inline_save_btn"):
+                if edits_payload and edits_payload.strip():
+                    try:
+                        changes = json.loads(edits_payload)
+                        col_to_db = {
+                            "Địa Chỉ": "address",
+                            "Quận/Huyện": "district",
+                            "Giá": "price",
+                            "Diện Tích": "area",
+                            "SĐT": "contact_phone",
+                        }
+                        label_to_detail_key = {
+                            v: k for k, v in src.local_processor.LISTING_DETAIL_LABELS.items()
+                        }
+                        for rid_str, col_map in changes.items():
+                            rid = int(rid_str)
+                            rm = src.database.get_room_by_id(rid)
+                            if not rm:
+                                continue
+                            updates = {}
+                            details = dict(rm.get("listing_details") or {})
+                            details_changed = False
+                            for col_name, new_val in col_map.items():
+                                if col_name in col_to_db:
+                                    updates[col_to_db[col_name]] = new_val
+                                elif col_name in label_to_detail_key:
+                                    details[label_to_detail_key[col_name]] = new_val
+                                    details_changed = True
+                            if details_changed:
+                                updates["listing_details"] = details
+                            if updates:
+                                src.database.update_room(rid, updates)
+                        st.cache_data.clear()
+                        st.toast("✅ Đã lưu thay đổi và khóa bảng!", icon="🔒")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Lỗi lưu bảng: {exc}")
+
+        st.components.v1.html(
+            """
+            <script>
+            (function() {
+                const doc = window.parent.document;
+                if (doc._tab3EditKeyBound) return;
+                doc._tab3EditKeyBound = true;
+                doc._tab3EditMode = false;
+
+                function showBadge(text, bg) {
+                    let badge = doc.getElementById('tab3-edit-badge');
+                    if (!badge) {
+                        badge = doc.createElement('div');
+                        badge.id = 'tab3-edit-badge';
+                        badge.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:99999;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;color:#fff;box-shadow:0 4px 12px rgba(0,0,0,0.15);';
+                        doc.body.appendChild(badge);
+                    }
+                    badge.textContent = text;
+                    badge.style.background = bg;
+                    badge.style.display = 'block';
+                }
+
+                function setEditMode(enabled) {
+                    doc._tab3EditMode = enabled;
+                    const table = doc.getElementById('tab3-rooms-table');
+                    if (!table) return;
+                    const cells = table.querySelectorAll('td[data-editable="true"]');
+                    cells.forEach(td => {
+                        td.contentEditable = enabled ? 'true' : 'false';
+                        td.style.outline = enabled ? '1px dashed #94a3b8' : '';
+                        td.style.backgroundColor = enabled ? '#fefce8' : '';
+                    });
+                    if (enabled) {
+                        showBadge('🔓 Đang sửa bảng (nhấn Esc rồi S để lưu & khóa)', '#2563eb');
+                    } else {
+                        showBadge('🔒 Đã khóa bảng', '#16a34a');
+                        setTimeout(() => {
+                            const b = doc.getElementById('tab3-edit-badge');
+                            if (b && !doc._tab3EditMode) b.style.display = 'none';
+                        }, 2000);
+                    }
+                }
+
+                doc.addEventListener('keydown', function(e) {
+                    const active = doc.activeElement;
+                    const inInput = active && (
+                        active.tagName === 'INPUT' ||
+                        active.tagName === 'TEXTAREA' ||
+                        active.isContentEditable
+                    );
+                    if (e.key === 'Escape' && active && active.isContentEditable) {
+                        active.blur();
+                        return;
+                    }
+                    if (inInput) return;
+                    const key = (e.key || '').toLowerCase();
+                    if (key === 'x' && !doc._tab3EditMode) {
+                        e.preventDefault();
+                        setEditMode(true);
+                    } else if (key === 's' && doc._tab3EditMode) {
+                        e.preventDefault();
+                        const table = doc.getElementById('tab3-rooms-table');
+                        const changes = {};
+                        if (table) {
+                            table.querySelectorAll('td[data-editable="true"]').forEach(td => {
+                                const orig = td.getAttribute('data-orig') || '';
+                                const cur = td.innerText.trim();
+                                if (cur !== orig) {
+                                    const rid = td.getAttribute('data-room-id');
+                                    const col = td.getAttribute('data-col');
+                                    if (!changes[rid]) changes[rid] = {};
+                                    changes[rid][col] = cur;
+                                    td.setAttribute('data-orig', cur);
+                                }
+                            });
+                        }
+                        setEditMode(false);
+                        if (Object.keys(changes).length > 0) {
+                            const ta = doc.querySelector('textarea[aria-label="__tab3_edits_payload__"]');
+                            if (ta) {
+                                const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
+                                setter.call(ta, JSON.stringify(changes));
+                                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                                setTimeout(() => {
+                                    const btns = Array.from(doc.querySelectorAll('button'));
+                                    const saveBtn = btns.find(b => b.innerText.includes('__tab3_save__'));
+                                    if (saveBtn) saveBtn.click();
+                                }, 120);
+                            }
+                        }
+                    }
+                });
+            })();
+            </script>
+            """,
+            height=0,
         )
         
         # Tải về file CSV dùng thư viện csv chuẩn tích hợp sẵn của Python
