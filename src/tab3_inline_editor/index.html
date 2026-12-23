@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;overflow:hidden;">
+<script>
+(function() {
+    function postToStreamlit(type, data) {
+        window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data || {}), "*");
+    }
+
+    postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+    postToStreamlit("streamlit:setFrameHeight", { height: 0 });
+
+    const doc = window.parent.document;
+
+    // Always update the save sender to point to the currently mounted component iframe
+    doc._tab3SendSave = function(changes) {
+        postToStreamlit("streamlit:setComponentValue", {
+            value: { ts: Date.now(), changes: changes }
+        });
+    };
+
+    function showBadge(text, bg) {
+        let badge = doc.getElementById('tab3-edit-badge');
+        if (!badge) {
+            badge = doc.createElement('div');
+            badge.id = 'tab3-edit-badge';
+            badge.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:99999;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:600;color:#fff;box-shadow:0 4px 12px rgba(0,0,0,0.15);';
+            doc.body.appendChild(badge);
+        }
+        badge.textContent = text;
+        badge.style.background = bg;
+        badge.style.display = 'block';
+    }
+
+    function setEditMode(enabled) {
+        doc._tab3EditMode = enabled;
+        const table = doc.getElementById('tab3-rooms-table');
+        if (!table) return;
+        const cells = table.querySelectorAll('td[data-editable="true"]');
+        cells.forEach(td => {
+            td.contentEditable = enabled ? 'true' : 'false';
+            td.style.outline = enabled ? '1px dashed #94a3b8' : '';
+            td.style.backgroundColor = enabled ? '#fefce8' : '';
+        });
+        if (enabled) {
+            showBadge('🔓 Đang sửa bảng (nhấn Esc rồi S để lưu & khóa)', '#2563eb');
+        } else {
+            showBadge('🔒 Đã lưu & khóa bảng', '#16a34a');
+            setTimeout(() => {
+                const b = doc.getElementById('tab3-edit-badge');
+                if (b && !doc._tab3EditMode) b.style.display = 'none';
+            }, 2200);
+        }
+    }
+
+    // Bind document-level listeners only once, delegating save through doc._tab3SendSave
+    if (doc._tab3EditKeyBoundV2) return;
+    doc._tab3EditKeyBoundV2 = true;
+    doc._tab3EditMode = false;
+
+    doc.addEventListener('click', function(e) {
+        const td = e.target && e.target.closest ? e.target.closest('#tab3-rooms-table tbody td') : null;
+        if (!td) return;
+        const tr = td.parentElement;
+        if (!tr) return;
+        if (doc._tab3SelectedRow && doc._tab3SelectedRow !== tr) {
+            const origBg = doc._tab3SelectedRow.getAttribute('data-orig-bg') || '';
+            doc._tab3SelectedRow.style.backgroundColor = origBg;
+        }
+        if (!tr.hasAttribute('data-orig-bg')) {
+            tr.setAttribute('data-orig-bg', tr.style.backgroundColor || '');
+        }
+        tr.style.backgroundColor = '#dcfce7';
+        doc._tab3SelectedRow = tr;
+    });
+
+    doc.addEventListener('keydown', function(e) {
+        const active = doc.activeElement;
+        const inInput = active && (
+            active.tagName === 'INPUT' ||
+            active.tagName === 'TEXTAREA' ||
+            active.isContentEditable
+        );
+        if (e.key === 'Escape' && active && active.isContentEditable) {
+            active.blur();
+            return;
+        }
+        if (inInput) return;
+        const key = (e.key || '').toLowerCase();
+        if (key === 'x' && !doc._tab3EditMode) {
+            e.preventDefault();
+            setEditMode(true);
+        } else if (key === 's' && doc._tab3EditMode) {
+            e.preventDefault();
+            const table = doc.getElementById('tab3-rooms-table');
+            const changes = {};
+            if (table) {
+                table.querySelectorAll('td[data-editable="true"]').forEach(td => {
+                    const orig = td.getAttribute('data-orig') || '';
+                    const cur = td.innerText.trim();
+                    if (cur !== orig) {
+                        const rid = td.getAttribute('data-room-id');
+                        const col = td.getAttribute('data-col');
+                        if (!changes[rid]) changes[rid] = {};
+                        changes[rid][col] = cur;
+                        td.setAttribute('data-orig', cur);
+                    }
+                });
+            }
+            setEditMode(false);
+            if (Object.keys(changes).length > 0 && typeof doc._tab3SendSave === 'function') {
+                doc._tab3SendSave(changes);
+            }
+        }
+    });
+})();
+</script>
+</body>
+</html>
