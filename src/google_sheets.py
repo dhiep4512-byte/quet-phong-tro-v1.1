@@ -25,9 +25,9 @@ SHEET_COLUMNS = [
     ("Hoa hồng (%)", "commission_percent"),
     ("Hợp đồng (tháng)", "lease_months"),
     ("Thang máy", "elevator"),
-    ("Điện (đồng)", "electric_fee"),
+    ("Điện", "electric_fee"),
     ("Nước", "water"),
-    ("Mạng (đồng)", "internet_fee"),
+    ("Mạng", "internet_fee"),
     ("Dịch vụ chung", "common_service"),
     ("Phí máy giặt (đồng)", "washing_machine_fee"),
     ("Máy giặt chung/riêng", "washing_machine_type"),
@@ -53,9 +53,9 @@ STUDIO_SHEET_COLUMNS = [
     ("Giá", "price"),
     ("Diện Tích", "area"),
     ("Thang máy", "elevator"),
-    ("Điện (đồng)", "electric_fee"),
+    ("Điện", "electric_fee"),
     ("Nước", "water"),
-    ("Mạng (đồng)", "internet_fee"),
+    ("Mạng", "internet_fee"),
     ("Dịch vụ chung", "common_service"),
     ("Tiền cọc", "deposit_terms"),
     ("Số người tối đa", "max_occupants"),
@@ -338,26 +338,30 @@ function onEdit(e) {
   var col = range.getColumn();
   if (col !== 1 || row <= 1) return;
 
+  var val = String(range.getValue()).trim().toLowerCase();
+  var targetName = null;
+  if (val === "chốt") targetName = "Chốt";
+  else if (val === "thuê") targetName = "Thuê";
+  else return;
+
   var sheet = range.getSheet();
-  if (sheet.getName() === "Chốt") return;
+  if (sheet.getName() === targetName) return;
 
-  if (String(range.getValue()).trim().toLowerCase() === "chốt") {
-    var ss = e.source;
-    var targetSheet = ss.getSheetByName("Chốt");
-    var cols = __SHEET_HEADERS__.length;
+  var ss = e.source;
+  var targetSheet = ss.getSheetByName(targetName);
+  var cols = __SHEET_HEADERS__.length;
 
-    if (!targetSheet) {
-      targetSheet = ss.insertSheet("Chốt");
-      var headers = sheet.getRange(1, 1, 1, cols).getValues()[0];
-      targetSheet.appendRow(headers);
-      targetSheet.getRange(1, 1, 1, cols).setFontWeight("bold");
-    }
-
-    var rowValues = sheet.getRange(row, 1, 1, cols).getValues()[0];
-    targetSheet.appendRow(rowValues);
-    sheet.getRange(row, 1, 1, cols).setBackground(null);
-    sheet.hideRows(row);
+  if (!targetSheet) {
+    targetSheet = ss.insertSheet(targetName);
+    var headers = sheet.getRange(1, 1, 1, cols).getValues()[0];
+    targetSheet.appendRow(headers);
+    targetSheet.getRange(1, 1, 1, cols).setFontWeight("bold");
   }
+
+  var rowValues = sheet.getRange(row, 1, 1, cols).getValues()[0];
+  targetSheet.appendRow(rowValues);
+  sheet.getRange(row, 1, 1, cols).setBackground(null);
+  sheet.hideRows(row);
 }
 """.replace("__SHEET_HEADERS__", json.dumps(SHEET_HEADERS, ensure_ascii=False))
 

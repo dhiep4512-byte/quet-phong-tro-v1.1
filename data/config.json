@@ -1,9 +1,13 @@
 {
   "google_sheets_mode": "webhook",
-  "google_sheets_webhook_url": "",
-  "google_sheets_webhook_token": "",
+  "google_sheets_webhook_url": "https://script.google.com/macros/s/AKfycbxNkKLVlZ18qJYorM7mxfRbsB8zfaGtPdIMAZm7FfsT8VNWhs2rzYRdicARSZmFBY4Y2Q/exec",
+  "google_sheets_webhook_token": "phongtroS_2026",
   "google_sheets_spreadsheet_id": "",
   "google_sheets_sheet_name": "DanhSachPhongTro",
+  "studio_google_sheets_webhook_url": "https://script.google.com/macros/s/AKfycbxCwxKgVcHKW1FVuEBDtlnH-qxCEKCBZ3Pc7dWRKIFx-UD96z8A4dtLAXFnytdOe5Tv8Q/exec",
+  "studio_google_sheets_webhook_token": "HIEP_DEP_TRAI_TOKEN",
+  "studio_google_sheets_spreadsheet_id": "",
+  "studio_google_drive_folder_id": "/1C5TIY843PZNYq_wtl4gb5oup5qCxUJnO",
   "facebook_enabled": true,
   "facebook_page_id": "",
   "facebook_access_token": "",
@@ -14,7 +18,6 @@
   "zalo_target_groups": [
     "STAR HOMES 3 - NGUỒN HÀNG",
     "Nguồn hàng 3m home (04)",
-    "NGUỒN HÀNG - LAN GẤU HOME",
     "NEW HOMES 03 🏡",
     "333 HOUSING- TỔNG KHO PHÒNG TRỌ HN",
     "NGUỒN PHÒNG NV HOME",
