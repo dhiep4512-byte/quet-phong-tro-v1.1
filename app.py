@@ -646,6 +646,41 @@ if tab2.open is not False:
             and st.session_state["studio_session_filter"] not in range(len(session_options))
         ):
             st.session_state.pop("studio_session_filter", None)
+        if st.button(
+            "🗑️ Xóa hết ảnh đã lưu",
+            key="studio_delete_all_saved_images_btn",
+            use_container_width=True,
+        ):
+            st.session_state["confirm_delete_all_saved_images"] = True
+
+        if st.session_state.get("confirm_delete_all_saved_images"):
+            st.warning(
+                "Bạn có chắc chắn muốn xóa toàn bộ ảnh đã lưu? Hành động này không thể hoàn tác."
+            )
+            c_ok, c_cancel = st.columns(2)
+            with c_ok:
+                if st.button(
+                    "✅ OK",
+                    key="studio_confirm_delete_all_saved_images_ok",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    total_deleted = 0
+                    for r in get_rooms(limit=None):
+                        total_deleted += src.database.delete_room_local_images(r["id"])
+                    st.session_state.pop("confirm_delete_all_saved_images", None)
+                    st.session_state.pop("studio_photo_room", None)
+                    st.toast(f"Đã xóa {total_deleted} ảnh đã lưu.")
+                    st.rerun()
+            with c_cancel:
+                if st.button(
+                    "Hủy",
+                    key="studio_confirm_delete_all_saved_images_cancel",
+                    use_container_width=True,
+                ):
+                    st.session_state.pop("confirm_delete_all_saved_images", None)
+                    st.rerun()
+
         selected_session_idx = st.selectbox(
             "Lọc theo lần quét:",
             range(len(session_options)),
@@ -704,6 +739,7 @@ if tab2.open is not False:
                     photo_room_ids = list(saved_image_paths_by_room)
                     if st.session_state.get("studio_photo_room") not in photo_room_ids:
                         st.session_state.pop("studio_photo_room", None)
+
                     selected_room_id = st.selectbox(
                         "Chọn phòng để xem ảnh",
                         photo_room_ids,
@@ -714,6 +750,7 @@ if tab2.open is not False:
                         ),
                         key="studio_photo_room",
                     )
+
                     gallery_columns = st.columns(8)
                     for image_index, image_path in enumerate(
                         saved_image_paths_by_room[selected_room_id]
@@ -1215,6 +1252,31 @@ if tab3.open is not False:
         if st.button("🔄 Làm mới dữ liệu", key="btn_refresh_tab3"):
             get_cached_table_data.clear()
             st.rerun()
+        single_room_id = st.number_input(
+            "ID phòng đẩy lẻ",
+            min_value=1,
+            step=1,
+            value=471,
+            key="single_room_id_tab3",
+            label_visibility="collapsed",
+        )
+        if st.button("📤 Đẩy 1 dòng theo ID", key="btn_sync_one_tab3"):
+            target_rooms = [
+                r for r in get_rooms(limit=100000, scan_session_id=t3_selected_session_id)
+                if r.get("id") == int(single_room_id)
+            ]
+            if not target_rooms:
+                st.warning(f"Không tìm thấy phòng ID {int(single_room_id)} trong danh sách hiện tại.")
+            else:
+                target_room = target_rooms[0]
+                _, _, sheets_service, _ = get_services()
+                ok, msg = sheets_service.sync_room(target_room)
+                if ok:
+                    update_room(target_room["id"], {"sheets_synced": 1})
+                    get_cached_table_data.clear()
+                    st.success(f"Đã đẩy phòng ID {target_room['id']} lên Google Sheets!")
+                else:
+                    st.error(f"Đẩy phòng ID {target_room['id']} thất bại: {msg}")
     with col_t3_sheet:
         if st.button("📊 Đẩy lên Google Sheets", key="btn_sync_sheets_tab3"):
             rooms_to_sync = [
