@@ -515,6 +515,7 @@ class ZaloCollector:
         skipped_videos = 0
         traversed_items = 0
         viewer_opened = False
+        album_native_sub1024 = False
 
         try:
             try:
@@ -530,7 +531,7 @@ class ZaloCollector:
                 "[class*='image-viewer'], .image-show",
                 timeout=2000,
             )
-            self._wait_page_ms(page, 250)
+            self._wait_page_ms(page, 60)
             viewer_root = page.locator(
                 ".photo-player-container__photo, .imageShow, .imageShowMainImage, "
                 ".photo-viewer, [class*='image-viewer'], .image-show"
@@ -548,6 +549,8 @@ class ZaloCollector:
                 thumb_urls = set()
                 slide_has_video = False
                 upgrade_waited = False
+                pre_upgrade_src = ""
+                pre_upgrade_dim = 0
                 poll_deadline = time.time() + 1.5
                 while True:
                     cur_complete = False
@@ -638,17 +641,24 @@ class ZaloCollector:
                     )
                     is_ready = bool(cur_main_src) and cur_complete and (cur_nat_w > 0 or not isinstance(vr_info, dict)) and is_new_slide
                     if is_ready:
-                        # Chờ ngắn ~280ms nếu ảnh còn nhỏ <= 1024px phòng trường hợp Zalo hoán đổi preview -> blob HD
-                        if max(cur_nat_w, cur_nat_h) <= 1024 and not upgrade_waited and cur_nat_w > 0:
-                            upgrade_waited = True
-                            self._wait_page_ms(page, 280)
-                            continue
+                        cur_max_dim = max(cur_nat_w, cur_nat_h)
+                        # Chờ ngắn ~180ms nếu ảnh còn nhỏ <= 1024px phòng trường hợp Zalo hoán đổi preview -> blob HD;
+                        # nếu ảnh đầu tiên xác nhận độ phân giải gốc của album vốn <= 1024px thì không phạt lặp lại cho các ảnh sau.
+                        if cur_max_dim <= 1024 and cur_nat_w > 0 and not album_native_sub1024:
+                            if not upgrade_waited:
+                                upgrade_waited = True
+                                pre_upgrade_src = cur_main_src
+                                pre_upgrade_dim = cur_max_dim
+                                self._wait_page_ms(page, 180)
+                                continue
+                            if cur_main_src == pre_upgrade_src and cur_max_dim == pre_upgrade_dim:
+                                album_native_sub1024 = True
                         break
                     if slide_has_video and not cur_main_src:
                         break
                     if time.time() >= poll_deadline:
                         break
-                    self._wait_page_ms(page, 90)
+                    self._wait_page_ms(page, 50)
 
                 if slide_has_video and not cur_main_src:
                     skipped_videos += 1
@@ -657,7 +667,7 @@ class ZaloCollector:
                         break
                     try:
                         page.keyboard.press("ArrowRight")
-                        self._wait_page_ms(page, 220)
+                        self._wait_page_ms(page, 70)
                     except Exception:
                         break
                     continue
@@ -713,7 +723,7 @@ class ZaloCollector:
                     break
                 try:
                     page.keyboard.press("ArrowRight")
-                    self._wait_page_ms(page, 220)
+                    self._wait_page_ms(page, 70)
                 except Exception:
                     break
         except Exception:
@@ -722,7 +732,7 @@ class ZaloCollector:
             if viewer_opened:
                 try:
                     page.keyboard.press("Escape")
-                    self._wait_page_ms(page, 150)
+                    self._wait_page_ms(page, 70)
                     close_btn = page.locator(
                         "[class*='image-viewer'] [class*='close'], .photo-viewer .close-btn, "
                         ".image-show__close, .imageShow [class*='close'], "
@@ -790,6 +800,10 @@ class ZaloCollector:
         retry_keys = set()
         retry_groups = set()
         pass1_succeeded_keys = set()
+        if _retry_only is None and _retry_groups is None:
+            self.last_incomplete_groups = set()
+        elif not hasattr(self, "last_incomplete_groups"):
+            self.last_incomplete_groups = set()
         _log_scan_trace(f"=== START scan_group_messages groups={target_groups} skip_existing={skip_existing} ===", reset=True)
         
         with sync_playwright() as p:
@@ -909,11 +923,11 @@ class ZaloCollector:
                             1, max_messages_per_group * 3
                         )
                         now_vn = datetime.now(VIETNAM_TIMEZONE)
-                        # Khi có mốc quét trước (group_since_time), cho phép cuộn sâu tới 200 lần (hoặc 80 nếu mốc cách > 48h)
-                        # để không dừng non trước mốc cũ nhưng vẫn có trần an toàn tránh cuộn vô tận.
+                        # Khi có mốc quét trước (group_since_time), tính trần an toàn tỷ lệ thuận với khoảng cách thời gian
+                        # để luôn cuộn lùi tới đúng mốc cũ (hoặc đỉnh lịch sử nhóm), không bao giờ giảm ngược khi age_hours > 48h.
                         if group_since_time is not None:
-                            age_hours = (now_vn - group_since_time).total_seconds() / 3600.0
-                            scroll_attempts = 80 if age_hours > 48 else 200
+                            age_hours = max(1.0, (now_vn - group_since_time).total_seconds() / 3600.0)
+                            scroll_attempts = min(5000, max(800, int(age_hours * 35)))
                         else:
                             scroll_attempts = min(12, max(3, (bubble_context_limit + 9) // 10))
 
@@ -979,6 +993,7 @@ class ZaloCollector:
                                 prev_bottom_sig = cur_sig
                         except Exception:
                             pass
+                        bottom_settled_at = datetime.now(VIETNAM_TIMEZONE)
 
                         chat_ref_dt = None
                         try:
@@ -991,13 +1006,16 @@ class ZaloCollector:
                         except Exception:
                             chat_ref_dt = None
 
-                        since_cutoff = (
-                            group_since_time.replace(second=0, microsecond=0) - timedelta(minutes=2)
+                        exact_since_cutoff = group_since_time
+                        minute_since_cutoff = (
+                            group_since_time.replace(second=0, microsecond=0)
                             if group_since_time is not None
                             else None
                         )
+                        since_cutoff = exact_since_cutoff
+                        bottom_fast_stopped = False
                         # Kiểm tra nhanh ở đáy khung chat: lọc bỏ node cha/con lồng nhau và dedupe để tránh 1 tin bị đếm thành 3.
-                        if existing_hashes:
+                        if existing_hashes or existing_cli_msg_ids:
                             try:
                                 bottom_candidates = page.evaluate(
                                     r"""(sel) => {
@@ -1071,23 +1089,40 @@ class ZaloCollector:
                                     for item in reversed(bottom_candidates):
                                         b_txt = (item.get("text") or item.get("rawText") or "").strip()
                                         if len(b_txt) >= 15 and not is_ignorable_message(b_txt) and not _is_image_attachment_metadata(b_txt):
-                                            if compute_hash(b_txt, group_name) in existing_hashes:
+                                            _b_cli = ""
+                                            for _btok in (item.get("uid"), item.get("qid")):
+                                                _mb_cli = re.search(r"(?:bb_msg_id_|message-frame_|^|_)(\d{13})(?:\D|$)", str(_btok or ""))
+                                                if _mb_cli:
+                                                    _b_cli = _mb_cli.group(1)
+                                                    break
+                                            _is_existing_bottom = (
+                                                (bool(_b_cli) and _b_cli in existing_cli_msg_ids)
+                                                or (compute_hash(b_txt, group_name) in existing_hashes)
+                                                or (bool(_b_cli) and compute_hash(b_txt, group_name, cli_msg_id=_b_cli) in existing_hashes)
+                                            )
+                                            if _is_existing_bottom:
                                                 b_dom_time = None
-                                                if since_cutoff is not None:
+                                                b_has_epoch = False
+                                                if exact_since_cutoff is not None:
                                                     b_dom_time = self._extract_dom_epoch_time(item.get("uid"), item.get("qid"))
-                                                    dom_t_str = (item.get("domTime") or "").strip()
-                                                    if b_dom_time is None and dom_t_str:
-                                                        b_dom_time = parse_zalo_message_time(dom_t_str, reference_dt=chat_ref_dt)
-                                                    if b_dom_time is None:
-                                                        b_dom_time = parse_zalo_message_time(b_txt, reference_dt=chat_ref_dt)
-                                                    if b_dom_time is not None and b_dom_time >= since_cutoff:
+                                                    if b_dom_time is not None:
+                                                        b_has_epoch = True
+                                                    else:
+                                                        dom_t_str = (item.get("domTime") or "").strip()
+                                                        if dom_t_str:
+                                                            b_dom_time = parse_zalo_message_time(dom_t_str, reference_dt=chat_ref_dt)
+                                                        if b_dom_time is None:
+                                                            b_dom_time = parse_zalo_message_time(b_txt, reference_dt=chat_ref_dt)
+                                                    b_cmp_cutoff = exact_since_cutoff if b_has_epoch else minute_since_cutoff
+                                                    if b_dom_time is not None and b_cmp_cutoff is not None and b_dom_time >= b_cmp_cutoff:
                                                         break
                                                 consecutive_existing_any += 1
-                                                if since_cutoff is None or b_dom_time is not None:
+                                                if exact_since_cutoff is None or b_dom_time is not None:
                                                     consecutive_existing_timed += 1
                                                 if consecutive_existing_timed >= 3 or consecutive_existing_any >= 5:
                                                     _safe_print(f"[Zalo] Nhóm '{group_name}': {max(consecutive_existing_timed, consecutive_existing_any)} tin mới nhất liên tiếp đã được quét ở lần trước, dừng cuộn.")
                                                     scroll_attempts = 0
+                                                    bottom_fast_stopped = True
                                                     break
                                             elif self._is_room_listing_candidate(b_txt):
                                                 break
@@ -1142,6 +1177,8 @@ class ZaloCollector:
                         total_seen_bubbles = 0
 
                         reached_since_time = False
+                        reached_history_top = False
+                        pre_cutoff_dom_keys = set()
                         older_timed_streak = 0
                         active_date_label_dt = None
                         cutoff_checked_keys = set()
@@ -1159,8 +1196,12 @@ class ZaloCollector:
                         prev_step_scroll = None
                         prev_step_top_anchor = None
                         bottom_resync_count = 0
+                        _scroll_step = 0
+                        _raw_scroll_iters = 0
+                        _max_raw_scroll_iters = max(25, scroll_attempts * 2 + 25)
                         # Thu thập cuốn chiếu từ đáy lên trên để tránh virtualized list gỡ tin đáy khỏi DOM
-                        for _scroll_step in range(scroll_attempts + 1):
+                        while _scroll_step <= scroll_attempts and _raw_scroll_iters < _max_raw_scroll_iters:
+                            _raw_scroll_iters += 1
                             step_anchor_scroll = None
                             try:
                                 _s_state = page.evaluate(
@@ -1200,7 +1241,7 @@ class ZaloCollector:
                                                 const pSt = args.pSt;
                                                 const dSh = args.dSh;
                                                 const ch = el.clientHeight || 800;
-                                                const fallbackStep = Math.max(320, Math.floor(ch * 0.45));
+                                                const fallbackStep = Math.max(480, Math.floor(ch * 0.82));
                                                 let anchorEl = null;
                                                 if (anc) {{
                                                     if (anc.uid && (anc.uid.startsWith('bb_msg_id_') || anc.uid.startsWith('msg_') || anc.uid.startsWith('message-frame_'))) {{
@@ -1298,8 +1339,8 @@ class ZaloCollector:
                                         const rHeight = (rootRect && rootRect.height > 0) ? rootRect.height : vh;
                                         const rTop = (rootRect && rootRect.height > 0) ? rootRect.top : 0;
                                         const rBottom = (rootRect && rootRect.height > 0) ? rootRect.bottom : vh;
-                                        const bandTop = rTop - rHeight * 0.45;
-                                        const bandBottom = rBottom + rHeight * 0.25;
+                                        const bandTop = rTop - rHeight * 0.65;
+                                        const bandBottom = rBottom + rHeight * 0.30;
                                         return nodes.map((el, idx) => {
                                             // Pass 2: nếu có bất kỳ node cha nào đã được giữ lại trong keptSet -> skip node con
                                             let skip = rawSkip[idx];
@@ -1758,16 +1799,26 @@ class ZaloCollector:
                                             )
                                         continue
 
-                                    if since_cutoff is not None:
-                                        if b_time is not None and b_time < since_cutoff:
-                                            # Kiểm tra grace window cho nhóm ảnh gửi TRƯỚC bài đăng: nếu tin gần nhất ngay dưới là bài đăng chưa có ảnh,
-                                            # cho phép lấy tiếp các bubble ảnh ngay phía trên trong vòng 10 phút trước mốc cutoff.
+                                    effective_cutoff = (
+                                        exact_since_cutoff if epoch_b_time is not None else minute_since_cutoff
+                                    )
+                                    is_preceding_grace_media = False
+                                    if effective_cutoff is not None:
+                                        if b_time is not None and b_time < effective_cutoff:
+                                            # Kiểm tra grace window chặt chẽ cho nhóm gửi ảnh TRƯỚC bài đăng:
+                                            # chỉ lấy nốt bubble ảnh thuần của CÙNG người gửi trong <= 3 phút sát biên cho bài đăng hợp lệ ngay dưới.
                                             in_preceding_grace = False
-                                            if is_preceding_group and (since_cutoff - b_time) <= timedelta(minutes=3):
+                                            if (
+                                                is_preceding_group
+                                                and exact_since_cutoff is not None
+                                                and (exact_since_cutoff - b_time) <= timedelta(minutes=3)
+                                            ):
                                                 last_real_msg = next(
                                                     (
                                                         m for m in reversed(group_messages)
-                                                        if not m.get("_is_sender_marker") and not m.get("_is_cutoff_skip")
+                                                        if not m.get("_is_sender_marker")
+                                                        and not m.get("_is_cutoff_skip")
+                                                        and not m.get("_is_duplicate_listing")
                                                     ),
                                                     None,
                                                 )
@@ -1778,45 +1829,67 @@ class ZaloCollector:
                                                     and not _is_image_attachment_metadata(pre_text)
                                                     and not self._is_sub_album_label(pre_text)
                                                 )
-                                                if last_real_msg is not None and cand_has_media and cand_not_listing:
-                                                    if (
-                                                        (last_real_msg.get("_is_text_candidate") and not last_real_msg.get("images"))
-                                                        or (not last_real_msg.get("_is_text_candidate") and last_real_msg.get("images"))
+                                                if (
+                                                    last_real_msg is not None
+                                                    and not last_real_msg.get("_is_boundary_only")
+                                                    and not last_real_msg.get("_is_sticker_separator")
+                                                    and cand_has_media
+                                                    and cand_not_listing
+                                                ):
+                                                    cand_sender_uid = self._extract_dom_sender_uid(
+                                                        snap.get("senderUid"),
+                                                        str((idb_record or {}).get("fromUid") or "").strip(),
+                                                        snap.get("uid"),
+                                                        snap.get("qid"),
+                                                    )
+                                                    cand_sender = snap.get("sender") or cand_sender_uid or "Thành viên nhóm"
+                                                    cand_meta = {
+                                                        "sender": cand_sender,
+                                                        "_sender_uid": cand_sender_uid,
+                                                        "_msg_time": b_time,
+                                                        "raw_text": pre_text,
+                                                    }
+                                                    if _is_sender_compatible(last_real_msg, cand_meta) and (
+                                                        (
+                                                            last_real_msg.get("_is_text_candidate")
+                                                            and len(last_real_msg.get("images") or []) < max_room_imgs
+                                                        )
+                                                        or (
+                                                            not last_real_msg.get("_is_text_candidate")
+                                                            and last_real_msg.get("images")
+                                                            and last_real_msg.get("_preceding_grace_owner")
+                                                        )
                                                     ):
                                                         in_preceding_grace = True
+                                                        is_preceding_grace_media = True
 
                                             if not in_preceding_grace:
-                                                if existing_hashes and bubble_key not in existing_checked_keys:
-                                                    chk_txt = (non_quote_text or pre_text).strip()
-                                                    if (
-                                                        len(chk_txt) >= 15
-                                                        and not is_ignorable_message(chk_txt)
-                                                        and not _is_image_attachment_metadata(chk_txt)
-                                                        and self._is_room_listing_candidate(chk_txt)
-                                                    ):
-                                                        existing_checked_keys.add(bubble_key)
-                                                        if compute_hash(chk_txt, group_name) in existing_hashes:
-                                                            consecutive_existing_in_scroll += 1
-                                                            if consecutive_existing_in_scroll + unknown_time_existing_streak >= 5:
-                                                                _log_scan_trace(
-                                                                    f"  [STOP_CUTOFF] group='{group_name}' reason=existing_hashes_under_cutoff key={bubble_key} b_time={b_time} since_cutoff={since_cutoff} streak={consecutive_existing_in_scroll + unknown_time_existing_streak}"
-                                                                )
-                                                                _safe_print(
-                                                                    f"[Zalo] Nhóm '{group_name}': Gặp {consecutive_existing_in_scroll + unknown_time_existing_streak} tin phòng liên tiếp đã quét ở lần trước, dừng cuộn."
-                                                                )
-                                                                reached_since_time = True
-                                                                break
-                                                if is_reliable_time and bubble_key not in cutoff_checked_keys:
-                                                    cutoff_checked_keys.add(bubble_key)
-                                                    older_timed_streak += 1
-                                                    # Hard guard chỉ áp dụng khi có epoch ms xác thực từ DOM/IndexedDB (tránh cắt nhầm do giờ quote)
-                                                    if epoch_b_time is not None and b_time < since_cutoff - timedelta(minutes=15):
-                                                        _log_scan_trace(
-                                                            f"  [STOP_CUTOFF] group='{group_name}' reason=hard_epoch_guard key={bubble_key} b_time={b_time} epoch={epoch_b_time} since_cutoff={since_cutoff}"
+                                                def _mark_above_cutoff_dom():
+                                                    _cur_top = snap.get("rectTop") if isinstance(snap, dict) else None
+                                                    for _r_idx, _r_snap, _ in iter_items:
+                                                        if not isinstance(_r_snap, dict):
+                                                            continue
+                                                        _r_top = _r_snap.get("rectTop")
+                                                        _is_above_or_at = (
+                                                            (_r_top <= _cur_top + 2)
+                                                            if (isinstance(_cur_top, (int, float)) and isinstance(_r_top, (int, float)))
+                                                            else (_r_idx <= orig_idx)
                                                         )
-                                                        reached_since_time = True
-                                                        break
-                                                if bubble_key not in seen_bubble_keys and len(_normalize_message_text(pre_text)) >= 15:
+                                                        if _is_above_or_at:
+                                                            for _kv in (
+                                                                _r_snap.get("uid"),
+                                                                _r_snap.get("qid"),
+                                                                _r_snap.get("frameId"),
+                                                                _r_snap.get("scanUid"),
+                                                            ):
+                                                                if _kv:
+                                                                    pre_cutoff_dom_keys.add(str(_kv))
+                                                                    pre_cutoff_dom_keys.add(f"id:{_kv}")
+                                                            for _usrc in (_r_snap.get("imgSrcs") or []):
+                                                                if _usrc and not _usrc.startswith("data:"):
+                                                                    duplicate_img_urls.add(_usrc)
+
+                                                if bubble_key not in seen_bubble_keys:
                                                     seen_bubble_keys.add(bubble_key)
                                                     bubble_records.append(
                                                         {
@@ -1842,10 +1915,52 @@ class ZaloCollector:
                                                             "_scan_uid": scan_uid,
                                                         }
                                                     )
-                                                required_streak = 2 if epoch_b_time is not None else 3
-                                                if older_timed_streak >= required_streak:
+                                                for _kv_self in (snap.get("uid"), snap.get("qid"), snap.get("frameId"), scan_uid, bubble_key):
+                                                    if _kv_self:
+                                                        pre_cutoff_dom_keys.add(str(_kv_self))
+                                                        pre_cutoff_dom_keys.add(f"id:{_kv_self}")
+                                                for _usrc_self in (img_srcs or []):
+                                                    if _usrc_self and not _usrc_self.startswith("data:"):
+                                                        duplicate_img_urls.add(_usrc_self)
+
+                                                # Khi có epoch_b_time xác thực tới mili-giây từ DOM/IndexedDB -> dừng NGAY đúng tại mốc cũ, không trượt sâu thêm.
+                                                if epoch_b_time is not None:
+                                                    _mark_above_cutoff_dom()
                                                     _log_scan_trace(
-                                                        f"  [STOP_CUTOFF] group='{group_name}' reason=older_timed_streak key={bubble_key} b_time={b_time} epoch={epoch_b_time} since_cutoff={since_cutoff} streak={older_timed_streak}/{required_streak}"
+                                                        f"  [STOP_CUTOFF] group='{group_name}' reason=exact_epoch_cutoff key={bubble_key} b_time={b_time} epoch={epoch_b_time} since_cutoff={exact_since_cutoff}"
+                                                    )
+                                                    reached_since_time = True
+                                                    break
+
+                                                if existing_hashes and bubble_key not in existing_checked_keys:
+                                                    chk_txt = (non_quote_text or pre_text).strip()
+                                                    if (
+                                                        len(chk_txt) >= 15
+                                                        and not is_ignorable_message(chk_txt)
+                                                        and not _is_image_attachment_metadata(chk_txt)
+                                                        and self._is_room_listing_candidate(chk_txt)
+                                                    ):
+                                                        existing_checked_keys.add(bubble_key)
+                                                        if compute_hash(chk_txt, group_name) in existing_hashes:
+                                                            consecutive_existing_in_scroll += 1
+                                                            if consecutive_existing_in_scroll + unknown_time_existing_streak >= 5:
+                                                                _mark_above_cutoff_dom()
+                                                                _log_scan_trace(
+                                                                    f"  [STOP_CUTOFF] group='{group_name}' reason=existing_hashes_under_cutoff key={bubble_key} b_time={b_time} since_cutoff={effective_cutoff} streak={consecutive_existing_in_scroll + unknown_time_existing_streak}"
+                                                                )
+                                                                _safe_print(
+                                                                    f"[Zalo] Nhóm '{group_name}': Gặp {consecutive_existing_in_scroll + unknown_time_existing_streak} tin phòng liên tiếp đã quét ở lần trước, dừng cuộn."
+                                                                )
+                                                                reached_since_time = True
+                                                                break
+                                                if is_reliable_time and bubble_key not in cutoff_checked_keys:
+                                                    cutoff_checked_keys.add(bubble_key)
+                                                    older_timed_streak += 1
+                                                required_streak = 2 if dom_time_str else 3
+                                                if older_timed_streak >= required_streak:
+                                                    _mark_above_cutoff_dom()
+                                                    _log_scan_trace(
+                                                        f"  [STOP_CUTOFF] group='{group_name}' reason=older_timed_streak key={bubble_key} b_time={b_time} epoch={epoch_b_time} since_cutoff={effective_cutoff} streak={older_timed_streak}/{required_streak}"
                                                     )
                                                     reached_since_time = True
                                                     break
@@ -2039,12 +2154,15 @@ class ZaloCollector:
                                     has_existing_content_hash = bool(
                                         existing_hashes and compute_hash(text, group_name) in existing_hashes
                                     )
+                                    repost_cutoff = (
+                                        exact_since_cutoff if epoch_b_time is not None else minute_since_cutoff
+                                    )
                                     is_repost_after_cutoff = bool(
                                         not is_same_cli_msg
                                         and has_existing_content_hash
                                         and b_time is not None
-                                        and since_cutoff is not None
-                                        and b_time >= since_cutoff
+                                        and repost_cutoff is not None
+                                        and b_time >= repost_cutoff
                                     )
                                     is_duplicate_hash = bool(
                                         is_text_candidate
@@ -2057,7 +2175,7 @@ class ZaloCollector:
                                     if is_text_candidate and existing_hashes and bubble_key not in existing_checked_keys:
                                         existing_checked_keys.add(bubble_key)
                                         if is_duplicate_hash:
-                                            if since_cutoff is None or (b_time is not None and b_time < since_cutoff):
+                                            if repost_cutoff is None or (b_time is not None and b_time < repost_cutoff):
                                                 consecutive_existing_in_scroll += 1
                                                 unknown_time_existing_streak = 0
                                             elif b_time is None:
@@ -2109,7 +2227,7 @@ class ZaloCollector:
                                         )
                                         if consecutive_existing_in_scroll + unknown_time_existing_streak >= 5:
                                             _log_scan_trace(
-                                                f"  [STOP_CUTOFF] group='{group_name}' reason=duplicate_hash_streak key={bubble_key} b_time={b_time} since_cutoff={since_cutoff} streak={consecutive_existing_in_scroll + unknown_time_existing_streak}"
+                                                f"  [STOP_CUTOFF] group='{group_name}' reason=duplicate_hash_streak key={bubble_key} b_time={b_time} since_cutoff={repost_cutoff} streak={consecutive_existing_in_scroll + unknown_time_existing_streak}"
                                             )
                                             _safe_print(
                                                 f"[Zalo] Nhóm '{group_name}': Gặp {consecutive_existing_in_scroll + unknown_time_existing_streak} tin phòng liên tiếp đã quét ở lần trước, dừng cuộn."
@@ -2117,6 +2235,74 @@ class ZaloCollector:
                                             reached_since_time = True
                                             break
                                         continue
+
+                                    # Tối ưu tốc độ cho nhóm gửi ảnh TRƯỚC bài chữ (vd 3m home): nếu chùm ảnh rời nằm ngay trên
+                                    # bài đăng đã tồn tại trong DB (_is_duplicate_listing) của cùng người gửi -> bỏ qua tải ảnh & Photo Viewer.
+                                    if (
+                                        is_preceding_group
+                                        and need_media_scan
+                                        and not is_text_candidate
+                                        and not self._is_boundary_non_candidate(text)
+                                    ):
+                                        _owner_below = next(
+                                            (
+                                                _m for _m in reversed(group_messages)
+                                                if not _m.get("_is_sender_marker") and not _m.get("_is_duplicate_media")
+                                            ),
+                                            None,
+                                        )
+                                        _cur_media_meta = {
+                                            "sender": sender_name,
+                                            "_sender_uid": sender_uid,
+                                            "_msg_time": b_time,
+                                            "raw_text": text,
+                                        }
+                                        if (
+                                            _owner_below is not None
+                                            and _owner_below.get("_is_duplicate_listing")
+                                            and _is_sender_compatible(_owner_below, _cur_media_meta)
+                                            and _is_time_compatible(_owner_below, _cur_media_meta, direction="preceding")
+                                        ):
+                                            duplicate_img_urls.update(
+                                                u for u in img_srcs
+                                                if u and not u.startswith("data:") and "R0lGODlhAQAB" not in u
+                                            )
+                                            scanned_bubble_keys_with_media.add(bubble_key)
+                                            if scan_uid:
+                                                scanned_bubble_keys_with_media.add(scan_uid)
+                                            for _ebk in (snap.get("uid"), snap.get("qid"), snap.get("frameId")):
+                                                if _ebk:
+                                                    scanned_bubble_keys_with_media.add(str(_ebk))
+                                                    scanned_bubble_keys_with_media.add(f"id:{_ebk}")
+                                            bubble_records.append(
+                                                {
+                                                    "bubble_index": 0,
+                                                    "bubble_key": bubble_key,
+                                                    "scan_uid": scan_uid,
+                                                    "raw_text": text,
+                                                    "is_text_candidate": False,
+                                                    "is_duplicate": True,
+                                                    "is_boundary_only": True,
+                                                    "sender": sender_name,
+                                                    "sender_uid": sender_uid,
+                                                    "msg_time": b_time,
+                                                }
+                                            )
+                                            group_messages.append(
+                                                {
+                                                    "_is_boundary_only": True,
+                                                    "_is_duplicate_media": True,
+                                                    "raw_text": text,
+                                                    "sender": sender_name,
+                                                    "_sender_uid": sender_uid,
+                                                    "_msg_time": b_time,
+                                                    "_bubble_index": 0,
+                                                    "_bubble_key": bubble_key,
+                                                    "_scan_uid": scan_uid,
+                                                }
+                                            )
+                                            _log_scan_trace(f"  [skip_dup_media_preceding] group='{group_name}' key={bubble_key}")
+                                            continue
 
                                     if need_media_scan or has_expanded:
                                         if not (use_dom_snapshot and snap.get("allImgsReady") and not has_expanded):
@@ -2234,20 +2420,30 @@ class ZaloCollector:
                                                     max_room_imgs,
                                                     max(len(images), album_tile_cnt_for_viewer),
                                                 )
+                                            own_hashes = {
+                                                _h
+                                                for _im in images
+                                                for _h in (
+                                                    _image_content_hash(_im)
+                                                    or (Path(_im["path"]).stem if _im.get("path") else None),
+                                                )
+                                                if _h
+                                            }
+                                            all_previews_already_saved = bool(
+                                                not has_plus_overlay
+                                                and images
+                                                and own_hashes
+                                                and len(own_hashes) == len(images)
+                                                and own_hashes.issubset(existing_room_img_hashes)
+                                            )
                                             should_open_viewer = (
-                                                (has_plus_overlay and (len(images) + video_count) < expected_album_count)
-                                                or (use_hd_viewer and len(images) > 0)
+                                                not all_previews_already_saved
+                                                and (
+                                                    (has_plus_overlay and (len(images) + video_count) < expected_album_count)
+                                                    or (use_hd_viewer and len(images) > 0)
+                                                )
                                             )
                                             if should_open_viewer:
-                                                own_hashes = {
-                                                    _h
-                                                    for _im in images
-                                                    for _h in (
-                                                        _image_content_hash(_im)
-                                                        or (Path(_im["path"]).stem if _im.get("path") else None),
-                                                    )
-                                                    if _h
-                                                }
                                                 deferred_viewer_tasks.append(
                                                     {
                                                         "bubble": active_bubble,
@@ -2390,6 +2586,8 @@ class ZaloCollector:
                                         "cli_msg_id": cli_msg_id,
                                         "_is_repost": is_repost_after_cutoff,
                                         "_is_text_candidate": is_text_candidate,
+                                        "_is_preceding_grace_media": is_preceding_grace_media,
+                                        "_preceding_grace_owner": is_preceding_grace_media,
                                         "_msg_time": b_time,
                                         "_bubble_index": 0,
                                         "_bubble_key": bubble_key,
@@ -2407,6 +2605,60 @@ class ZaloCollector:
                             # Xử lý các album +N sau khi đã đọc xong toàn bộ bubble trong màn hình hiện tại
                             for vtask in deferred_viewer_tasks:
                                 try:
+                                    # Tối ưu tốc độ cho nhóm gửi ảnh SAU bài chữ: nếu chùm ảnh rời nằm ngay dưới
+                                    # một bài đăng đã tồn tại trong DB (_is_duplicate_listing) của cùng người gửi -> bỏ qua mở Photo Viewer.
+                                    v_tmsg = vtask.get("target_msg")
+                                    if (
+                                        not is_preceding_group
+                                        and isinstance(v_tmsg, dict)
+                                        and not v_tmsg.get("_is_text_candidate")
+                                    ):
+                                        _t_pos = next((_i for _i, _m in enumerate(group_messages) if _m is v_tmsg), None)
+                                        if _t_pos is not None:
+                                            _dup_owner_above = None
+                                            for _upper_m in group_messages[_t_pos + 1:]:
+                                                if _upper_m.get("_is_sender_marker"):
+                                                    continue
+                                                if _upper_m.get("_is_duplicate_listing"):
+                                                    if _is_sender_compatible(_upper_m, v_tmsg) and _is_time_compatible(
+                                                        _upper_m, v_tmsg, direction="following"
+                                                    ):
+                                                        _dup_owner_above = _upper_m
+                                                    break
+                                                if (
+                                                    _upper_m.get("_is_text_candidate")
+                                                    or _upper_m.get("_is_boundary_only")
+                                                    or _upper_m.get("_is_sticker_separator")
+                                                ):
+                                                    break
+                                                # Bubble ảnh trung gian giữa v_tmsg và bài chữ phía trên phải cùng người gửi
+                                                if not _is_sender_compatible(_upper_m, v_tmsg):
+                                                    break
+                                            if _dup_owner_above is not None:
+                                                for _old_im in (v_tmsg.get("images") or []):
+                                                    for _uk in ("url", "source_url"):
+                                                        if isinstance(_old_im, dict) and _old_im.get(_uk):
+                                                            duplicate_img_urls.add(_old_im[_uk])
+                                                v_tmsg["images"] = []
+                                                v_tmsg["image_errors"] = []
+                                                v_tmsg["_is_boundary_only"] = True
+                                                v_tmsg["_is_duplicate_media"] = True
+                                                _vbk = vtask.get("bubble_key")
+                                                if _vbk:
+                                                    scanned_bubble_keys_with_media.add(_vbk)
+                                                    pre_cutoff_dom_keys.add(_vbk)
+                                                    incomplete_media_keys.discard(_vbk)
+                                                if vtask.get("scan_uid"):
+                                                    scanned_bubble_keys_with_media.add(vtask["scan_uid"])
+                                                    pre_cutoff_dom_keys.add(vtask["scan_uid"])
+                                                for _evk in (vtask.get("snap_uid"), vtask.get("snap_qid"), vtask.get("snap_frame")):
+                                                    if _evk:
+                                                        scanned_bubble_keys_with_media.add(str(_evk))
+                                                        scanned_bubble_keys_with_media.add(f"id:{_evk}")
+                                                        pre_cutoff_dom_keys.add(str(_evk))
+                                                        pre_cutoff_dom_keys.add(f"id:{_evk}")
+                                                _log_scan_trace(f"  [skip_viewer_dup_following] group='{group_name}' key={_vbk}")
+                                                continue
                                     v_bubble = None
                                     if use_dom_snapshot:
                                         v_uid = vtask.get("snap_uid") or ""
@@ -2638,8 +2890,8 @@ class ZaloCollector:
                                             const deltaSh = (anchorSh !== null && curSh > anchorSh) ? (curSh - anchorSh) : 0;
                                             // Bù phần chiều cao Zalo vừa prepend ở đỉnh để không giật scrollTop về tọa độ cũ
                                             const effectiveAnchorSt = (anchorSt !== null) ? (anchorSt + deltaSh) : null;
-                                            const fallbackStep = Math.max(320, Math.floor(ch * 0.45));
-                                            const maxJump = Math.max(400, Math.floor(ch * 0.75));
+                                            const fallbackStep = Math.max(480, Math.floor(ch * 0.82));
+                                            const maxJump = Math.max(600, Math.floor(ch * 1.10));
                                             const minAllowedTop = (effectiveAnchorSt !== null) ? Math.max(0, effectiveAnchorSt - maxJump) : 0;
                                             if (effectiveAnchorSt !== null && before <= minAllowedTop + 10) {{
                                                 // scrollIntoView trong bước đã tự cuộn lên đủ xa -> giữ nguyên vị trí để không bỏ sót vùng quét
@@ -2657,9 +2909,9 @@ class ZaloCollector:
                                                 const aRect = anchorEl.getBoundingClientRect();
                                                 const cRect = el.getBoundingClientRect();
                                                 const aHeight = aRect.height || 0;
-                                                if (aHeight > 0 && aHeight < ch * 0.75) {{
+                                                if (aHeight > 0 && aHeight < ch * 0.85) {{
                                                     const relBottom = aRect.bottom - cRect.top;
-                                                    const targetRelBottom = ch * 0.85;
+                                                    const targetRelBottom = ch * 0.95;
                                                     const delta = relBottom - targetRelBottom;
                                                     if (delta < -40) {{
                                                         const clampedStep = Math.min(maxJump, Math.round(-delta));
@@ -2677,18 +2929,42 @@ class ZaloCollector:
                                         {"anc": top_anchor_info, "anchorSt": anchor_st_val, "anchorSh": anchor_sh_val},
                                     )
                                 if isinstance(scroll_res, dict) and scroll_res.get("after") == scroll_res.get("before") and not scroll_res.get("clamped"):
-                                    page.mouse.wheel(0, -350)
+                                    page.mouse.wheel(0, -550)
                             except Exception:
                                 pass
+                            _prev_sh_for_step = (
+                                float(prev_step_scroll.get("scrollHeight") or 0)
+                                if isinstance(prev_step_scroll, dict)
+                                else 0.0
+                            )
+                            _cur_sh_for_step = (
+                                float(step_anchor_scroll.get("scrollHeight") or 0)
+                                if isinstance(step_anchor_scroll, dict)
+                                else 0.0
+                            )
+                            _cur_st_after = (
+                                float(scroll_res.get("after"))
+                                if isinstance(scroll_res, dict) and isinstance(scroll_res.get("after"), (int, float))
+                                else (anchor_st_val if anchor_st_val is not None else 999.0)
+                            )
                             prev_step_scroll = step_anchor_scroll
                             if top_anchor_info:
                                 prev_step_top_anchor = top_anchor_info
-                            self._wait_page_ms(page, 350)
+                            self._wait_page_ms(page, 260 if _cur_st_after > 200 else 350)
                             prev_step_keys = step_seen_keys
                             last_scroll_moved = (
                                 isinstance(scroll_res, dict)
                                 and (scroll_res.get("after") != scroll_res.get("before") or scroll_res.get("after", 0) > 2)
                             )
+                            # Không trừ bước cuộn hiệu dụng ở nhịp đệm st=0 khi Zalo vừa prepend thêm lịch sử cũ
+                            _is_prepend_wait_step = (
+                                group_since_time is not None
+                                and new_unseen_in_step == 0
+                                and (anchor_st_val is not None and anchor_st_val <= 5)
+                                and _cur_sh_for_step > _prev_sh_for_step
+                            )
+                            if not _is_prepend_wait_step:
+                                _scroll_step += 1
                             try:
                                 def _read_top_sig():
                                     sig_info = None
@@ -2745,13 +3021,15 @@ class ZaloCollector:
                                     if not loaded_more:
                                         stagnant_scrolls += 1
                                         if stagnant_scrolls >= 4:
+                                            reached_history_top = True
                                             _log_scan_trace(f"  [STOP_LOOP] group='{group_name}' reason=stagnant_scrolls_server step={_scroll_step} cur_top_sig={cur_top_sig}")
                                             break
                                     else:
                                         stagnant_scrolls = 0
-                                elif new_unseen_in_step == 0 and is_same_view and not last_scroll_moved:
+                                elif new_unseen_in_step == 0 and is_same_view:
                                     stagnant_scrolls += 1
                                     if stagnant_scrolls >= 4:
+                                        reached_history_top = True
                                         _log_scan_trace(f"  [STOP_LOOP] group='{group_name}' reason=stagnant_scrolls_view step={_scroll_step} cur_top_sig={cur_top_sig}")
                                         break
                                 else:
@@ -2965,9 +3243,97 @@ class ZaloCollector:
                         for msg in group_messages:
                             msg.pop("_scan_uid", None)
 
+                        # Chốt chặn hậu kiểm mốc quét: loại bỏ mọi tin hoặc ảnh cũ hơn mốc lần trước
+                        # (bao gồm cả bubble gộp không có giờ riêng nhưng nằm phía trên một bubble đã xác nhận < cutoff).
+                        grace_only_img_keys = set()
+                        if group_since_time is not None and group_messages:
+                            last_leading_cutoff_idx = -1
+                            for _idx_gm, _gm in enumerate(group_messages):
+                                if _gm.get("_is_cutoff_skip"):
+                                    last_leading_cutoff_idx = _idx_gm
+                                    continue
+                                if _gm.get("_is_preceding_grace_media"):
+                                    continue
+                                _gm_t = _gm.get("_msg_time")
+                                _gm_cli = str(_gm.get("cli_msg_id") or "")
+                                _gm_is_epoch = _gm_cli.isdigit() and len(_gm_cli) == 13
+                                _gm_cut = exact_since_cutoff if _gm_is_epoch else minute_since_cutoff
+                                if _gm_t is not None and _gm_cut is not None:
+                                    if _gm_t >= _gm_cut:
+                                        break
+                                    last_leading_cutoff_idx = _idx_gm
+
+                            for _idx_gm, _gm in enumerate(group_messages):
+                                if _gm.get("_is_preceding_grace_media"):
+                                    for _gim in (_gm.get("images") or []):
+                                        if isinstance(_gim, dict):
+                                            for _gk in ("path", "url", "source_url"):
+                                                if _gim.get(_gk):
+                                                    grace_only_img_keys.add(_gim[_gk])
+                                    continue
+                                _gm_t = _gm.get("_msg_time")
+                                _gm_cli = str(_gm.get("cli_msg_id") or "")
+                                _gm_is_epoch = _gm_cli.isdigit() and len(_gm_cli) == 13
+                                _gm_cut = exact_since_cutoff if _gm_is_epoch else minute_since_cutoff
+                                _is_before_cutoff = (_idx_gm <= last_leading_cutoff_idx) or (
+                                    _gm_t is not None and _gm_cut is not None and _gm_t < _gm_cut
+                                )
+                                if _is_before_cutoff and not _gm.get("_is_cutoff_skip"):
+                                    for _old_im in (_gm.get("images") or []):
+                                        if isinstance(_old_im, dict):
+                                            for _uk in ("url", "source_url"):
+                                                if _old_im.get(_uk):
+                                                    duplicate_img_urls.add(_old_im[_uk])
+                                    _gm["_is_boundary_only"] = True
+                                    _gm["_is_cutoff_skip"] = True
+                                    _gm["_is_text_candidate"] = False
+                                    _gm["images"] = []
+                                    _gm["image_errors"] = []
+                                    _bidx = _gm.get("_bubble_index")
+                                    if isinstance(_bidx, int) and 0 <= _bidx < len(bubble_records):
+                                        bubble_records[_bidx]["is_text_candidate"] = False
+                                        bubble_records[_bidx]["is_boundary_only"] = True
+
+                        # Ghi nhận thời gian tin nhắn mới nhất trong nhóm trước khi xóa khóa nội bộ _msg_time
+                        parsed_group_times = [
+                            m.get("_msg_time") or parse_zalo_message_time(m.get("raw_text", ""), reference_dt=chat_ref_dt)
+                            for m in group_messages
+                            if not m.get("_is_cutoff_skip")
+                        ]
+                        newest_group_msg_ts = max((t for t in parsed_group_times if t is not None), default=None)
+
                         messages_to_process, unmatched_image_messages = _prepare_group_messages(
                             group_name, group_messages
                         )
+                        if grace_only_img_keys and unmatched_image_messages:
+                            attached_grace_keys = {
+                                _im.get(_gk)
+                                for _m in messages_to_process
+                                for _im in (_m.get("images") or [])
+                                if isinstance(_im, dict)
+                                for _gk in ("path", "url", "source_url")
+                                if _im.get(_gk)
+                            }
+                            unmatched_image_messages = [
+                                _um
+                                for _um in (
+                                    {
+                                        **_um,
+                                        "images": [
+                                            _im
+                                            for _im in (_um.get("images") or [])
+                                            if not any(
+                                                isinstance(_im, dict)
+                                                and _im.get(_gk) in grace_only_img_keys
+                                                and _im.get(_gk) not in attached_grace_keys
+                                                for _gk in ("path", "url", "source_url")
+                                            )
+                                        ],
+                                    }
+                                    for _um in unmatched_image_messages
+                                )
+                                if _um.get("images") or _um.get("image_errors")
+                            ]
                         processed_image_keys = {
                             image.get("path")
                             or image.get("url")
@@ -3068,7 +3434,7 @@ class ZaloCollector:
                             )
                         else:
                             page_images, page_image_errors = [], []
-                        duplicate_or_boundary_keys = set()
+                        duplicate_or_boundary_keys = set(pre_cutoff_dom_keys)
                         for rec in bubble_records:
                             if rec.get("is_duplicate") or rec.get("is_boundary_only"):
                                 if rec.get("bubble_key"):
@@ -3180,6 +3546,8 @@ class ZaloCollector:
                             message.pop("_msg_time", None)
                             message.pop("_sender_uid", None)
                             message.pop("_grouped_with_prev", None)
+                            message.pop("_is_preceding_grace_media", None)
+                            message.pop("_preceding_grace_owner", None)
                             message_key = self._stable_message_key(group_name, message)
                             if (
                                 _retry_only is not None
@@ -3223,24 +3591,34 @@ class ZaloCollector:
                                 elif _retry_only is None:
                                     pass1_succeeded_keys.add(message_key)
                                 
-                        # Cập nhật thời gian quét cuối cùng cho nhóm hiện tại khi không có lỗi retry.
+                        # Chỉ cập nhật mốc thời gian quét khi nhóm không có lỗi retry VÀ đã thực sự quét lùi chạm mốc cũ (hoặc đỉnh lịch sử chat).
                         try:
                             group_has_retry = (
                                 group_had_failure
                                 or (group_name in retry_groups)
                                 or any(k[0] == group_name for k in retry_keys)
                             )
-                            if not group_has_retry:
-                                parsed_times = [
-                                    m.get("_msg_time") or parse_zalo_message_time(m.get("raw_text", ""), reference_dt=chat_ref_dt)
-                                    for m in group_messages
-                                    if not m.get("_is_cutoff_skip")
-                                ]
-                                new_ts = max((t for t in parsed_times if t is not None), default=None)
+                            completed_since_window = (
+                                group_since_time is None
+                                or reached_since_time
+                                or reached_history_top
+                                or bottom_fast_stopped
+                            )
+                            if not completed_since_window:
+                                self.last_incomplete_groups.add(group_name)
+                                _log_scan_trace(
+                                    f"  [KEEP_OLD_SCAN_TIME] group='{group_name}' since={group_since_time} steps={_scroll_step}/{scroll_attempts}"
+                                )
+                                _safe_print(
+                                    f"[Zalo] Cảnh báo: Nhóm '{group_name}' dừng trước khi chạm mốc quét cũ, giữ nguyên mốc thời gian cũ để lần sau quét bù."
+                                )
+                            elif not group_has_retry:
+                                self.last_incomplete_groups.discard(group_name)
+                                anchor_scan_dt = bottom_settled_at or group_scan_started_at
                                 target_ts = (
-                                    max(new_ts, group_scan_started_at)
-                                    if new_ts is not None
-                                    else group_scan_started_at
+                                    max(newest_group_msg_ts + timedelta(milliseconds=1), anchor_scan_dt)
+                                    if newest_group_msg_ts is not None
+                                    else anchor_scan_dt
                                 )
                                 set_last_scan_time(group_name=group_name, scan_time=target_ts)
                                 _safe_print(f"[Zalo] Đã lưu mốc thời gian quét nhóm {group_name}: {target_ts.strftime('%Y-%m-%d %H:%M:%S')}")

@@ -483,20 +483,28 @@ if tab1.open is not False:
                         skip_existing=not force_rescan,
                         since_timestamp=None,
                     )
-                    # Cập nhật mốc thời gian quét cho tất cả các nhóm không bị lỗi (kể cả khi chỉ có ảnh chờ xác nhận)
+                    # Cập nhật mốc thời gian quét chỉ cho các nhóm đã hoàn tất tới mốc cũ và không bị lỗi
+                    incomplete_cutoff_groups = set(getattr(collector, "last_incomplete_groups", set()) or set())
                     failed_groups = {
                         m.get("group_name")
                         for m in msgs
                         if m.get("processing_error") or m.get("retry_error")
-                    }
+                    } | incomplete_cutoff_groups
                     for g in groups:
                         if g not in failed_groups:
-                            set_last_scan_time(g, scan_started_at)
+                            existing_g_ts = get_last_scan_time(g)
+                            if existing_g_ts is None or existing_g_ts < scan_started_at:
+                                set_last_scan_time(g, scan_started_at)
                     if not failed_groups:
                         group_times = [t for g in groups if (t := get_last_scan_time(g)) is not None]
                         set_last_scan_time(
                             "__global__",
                             min(group_times) if group_times else scan_started_at,
+                        )
+                    elif incomplete_cutoff_groups:
+                        st.warning(
+                            "⚠️ Một số nhóm chưa cuộn lùi tới mốc lần quét trước (hệ thống đã giữ nguyên mốc cũ để lần sau quét bù): "
+                            + ", ".join(sorted(incomplete_cutoff_groups))
                         )
 
                     # L\u01b0u th\u1ed1ng k\u00ea l\u1ea7n qu\u00e9t

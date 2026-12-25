@@ -635,15 +635,18 @@ class CollectorRetryTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("Phòng trọ mới quote tin cũ", messages[0]["raw_text"])
 
-    def test_scan_keeps_boundary_message_within_two_minute_cutoff(self):
+    def test_scan_keeps_same_minute_text_boundary_and_blocks_older_minute(self):
         from datetime import datetime
         from src.database import VIETNAM_TIMEZONE
 
-        boundary_bubble = FakeBubble()
-        boundary_bubble.inner_text = lambda: "a\nNguyễn Văn D\n10:14 18/11/2026\nPhòng trọ sát mốc giá 3.5 triệu/tháng tại Thanh Xuân"
+        older_minute_bubble = FakeBubble()
+        older_minute_bubble.inner_text = lambda: "a\nNguyễn Văn C\n10:14 18/11/2026\nPhòng trọ cũ hơn mốc 1 phút giá 3.2 triệu/tháng tại Cầu Giấy"
+
+        same_minute_bubble = FakeBubble()
+        same_minute_bubble.inner_text = lambda: "a\nNguyễn Văn D\n10:15 18/11/2026\nPhòng trọ cùng phút mốc giá 3.5 triệu/tháng tại Thanh Xuân"
 
         page = FakePage()
-        page.bubbles = [boundary_bubble]
+        page.bubbles = [older_minute_bubble, same_minute_bubble]
         browser = MagicMock()
         browser.pages = [page]
         playwright = MagicMock()
@@ -655,7 +658,7 @@ class CollectorRetryTests(unittest.TestCase):
         sync_module = types.ModuleType("playwright.sync_api")
         sync_module.sync_playwright = sync_playwright
 
-        # Giây = 45 -> cắt giây về 10:15:00 rồi trừ 2 phút -> cutoff 10:13:00 -> giữ tin 10:14
+        # Với tin chỉ có giờ HH:MM (cụt giây), mốc 10:15:45 giữ tin cùng phút 10:15 nhưng chặn đứng tin 10:14
         since_time = datetime(2026, 11, 18, 10, 15, 45, tzinfo=VIETNAM_TIMEZONE)
 
         with patch.dict(
@@ -677,7 +680,465 @@ class CollectorRetryTests(unittest.TestCase):
             )
 
         self.assertEqual(len(messages), 1)
-        self.assertIn("Phòng trọ sát mốc", messages[0]["raw_text"])
+        self.assertIn("Phòng trọ cùng phút mốc", messages[0]["raw_text"])
+
+    def test_exact_epoch_cutoff_stops_immediately_and_blocks_page_fallback_above_cutoff(self):
+        from datetime import datetime, timedelta
+        from src.database import VIETNAM_TIMEZONE
+
+        since_time = datetime(2026, 12, 22, 18, 0, 0, tzinfo=VIETNAM_TIMEZONE)
+        t_old_photo = since_time - timedelta(seconds=90)   # 17:58:30 (< since_time)
+        t_old_room = since_time - timedelta(seconds=30)    # 17:59:30 (chỉ cũ hơn mốc 30s!)
+        t_new_room = since_time + timedelta(seconds=10)    # 18:00:10 (> since_time)
+
+        uid_old_photo = f"bb_msg_id_{int(t_old_photo.timestamp() * 1000)}"
+        uid_old_room = f"bb_msg_id_{int(t_old_room.timestamp() * 1000)}"
+        uid_new_room = f"bb_msg_id_{int(t_new_room.timestamp() * 1000)}"
+
+        b_old_photo = FakeBubble()
+        b_old_room = FakeBubble()
+        b_new_room = FakeBubble()
+
+        page = FakePage()
+        page.bubbles = [b_old_photo, b_old_room, b_new_room]
+
+        def fake_eval(script, arg=None):
+            if isinstance(arg, str) and arg.startswith(".message-view"):
+                return [
+                    {
+                        "skip": False,
+                        "uid": uid_old_photo,
+                        "qid": uid_old_photo,
+                        "frameId": "",
+                        "scanUid": "s_old_photo",
+                        "rectTop": 50,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "22/12/2026",
+                        "nextDateLabel": "",
+                        "sender": "Sale A",
+                        "senderUid": "111",
+                        "groupedWithPrev": False,
+                        "domTime": "17:58",
+                        "isGroupTime": False,
+                        "imgSrcs": ["https://zalo.example/old_above_cutoff.jpg"],
+                        "albumTileCount": 1,
+                        "videoCount": 0,
+                        "rawText": "",
+                        "nonQuoteText": "",
+                        "hasExpandBtn": False,
+                        "hasMedia": True,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                    },
+                    {
+                        "skip": False,
+                        "uid": uid_old_room,
+                        "qid": uid_old_room,
+                        "frameId": "",
+                        "scanUid": "s_old_room",
+                        "rectTop": 200,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "22/12/2026",
+                        "nextDateLabel": "",
+                        "sender": "Sale A",
+                        "senderUid": "111",
+                        "groupedWithPrev": False,
+                        "domTime": "17:59",
+                        "isGroupTime": False,
+                        "imgSrcs": [],
+                        "albumTileCount": 0,
+                        "videoCount": 0,
+                        "rawText": "Mã OLD30S\nĐịa chỉ: Ngõ 10 Cầu Giấy\nGiá 4tr",
+                        "nonQuoteText": "Mã OLD30S\nĐịa chỉ: Ngõ 10 Cầu Giấy\nGiá 4tr",
+                        "hasExpandBtn": False,
+                        "hasMedia": False,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                    },
+                    {
+                        "skip": False,
+                        "uid": uid_new_room,
+                        "qid": uid_new_room,
+                        "frameId": "",
+                        "scanUid": "s_new_room",
+                        "rectTop": 400,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "22/12/2026",
+                        "nextDateLabel": "",
+                        "sender": "Sale B",
+                        "senderUid": "222",
+                        "groupedWithPrev": False,
+                        "domTime": "18:00",
+                        "isGroupTime": False,
+                        "imgSrcs": [],
+                        "albumTileCount": 0,
+                        "videoCount": 0,
+                        "rawText": "Mã NEW10S\nĐịa chỉ: Ngõ 99 Xuân Thủy\nGiá 5tr",
+                        "nonQuoteText": "Mã NEW10S\nĐịa chỉ: Ngõ 99 Xuân Thủy\nGiá 5tr",
+                        "hasExpandBtn": False,
+                        "hasMedia": False,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                    },
+                ]
+            return None
+
+        page.evaluate = fake_eval
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        def fake_save_imgs(req, scope, grp, txt, exclude_urls=None, include_context=False):
+            if include_context:
+                # Giả lập page_fallback quét thấy ảnh của bubble cũ nằm ở nửa trên màn hình
+                if exclude_urls and "https://zalo.example/old_above_cutoff.jpg" in exclude_urls:
+                    return ([], [])
+                return (
+                    [
+                        {
+                            "url": "https://zalo.example/old_above_cutoff.jpg",
+                            "path": "old_above_cutoff.jpg",
+                            "source_text": "",
+                            "source_bubble_key": uid_old_photo,
+                        }
+                    ],
+                    [],
+                )
+            return ([], [])
+
+        unmatched = []
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch.object(
+            ZaloCollector, "_save_message_images", side_effect=fake_save_imgs
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages(
+                ["NEW HOMES 03 🏡"],
+                since_timestamp=since_time,
+                on_unmatched_images=lambda m: unmatched.append(m),
+            )
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(len(room_msgs), 1)
+        self.assertIn("NEW10S", room_msgs[0]["raw_text"])
+        self.assertEqual(unmatched, [])
+        self.assertEqual(collector.last_incomplete_groups, set())
+
+    def test_long_gap_over_48h_scrolls_past_80_steps_until_reaching_since_time(self):
+        from datetime import datetime, timedelta
+        from src.database import VIETNAM_TIMEZONE
+
+        _db_mod.clear_last_scan_time()
+        now_vn = datetime.now(VIETNAM_TIMEZONE)
+        # Khoảng cách 75 giờ (> 48h): trước đây bị kẹp cứng ở 80 bước
+        since_time = now_vn - timedelta(hours=75)
+        group = "MARGOT REALTY - NGUỒN PHÒNG"
+        _db_mod.set_last_scan_time(group, since_time, allow_rollback=True)
+
+        page = FakePage()
+        step_state = {"step": 0, "st": 95000}
+        b_dummy = FakeBubble()
+        page.bubbles = [b_dummy]
+
+        def fake_eval(script, arg=None):
+            if "anchorTop" in script:
+                step_state["step"] += 1
+                before = step_state["st"]
+                step_state["st"] = max(0, before - 900)
+                return {"before": before, "after": step_state["st"], "step": 900}
+            if "topKey" in script:
+                return {
+                    "count": 1,
+                    "topKey": f"k_{step_state['step']}",
+                    "sh": 100000,
+                    "st": step_state["st"],
+                }
+            if "scrollHeight" in script and arg is None:
+                return {"scrollTop": step_state["st"], "scrollHeight": 100000, "clientHeight": 867}
+            if isinstance(arg, str) and arg.startswith(".message-view"):
+                s = step_state["step"]
+                if s < 95:
+                    msg_dt = now_vn - timedelta(minutes=s * 40 + 5)
+                    uid = f"bb_msg_id_{int(msg_dt.timestamp() * 1000)}"
+                    txt = f"Mã MG{s:03d}\nĐịa chỉ: Ngõ {s + 1} Cầu Giấy\nGiá 5tr"
+                else:
+                    # Bước 95 mới chạm mốc cũ (< since_time)
+                    msg_dt = since_time - timedelta(minutes=5)
+                    uid = f"bb_msg_id_{int(msg_dt.timestamp() * 1000)}"
+                    txt = "Mã MG_OLD\nĐịa chỉ: Ngõ 999 Cầu Giấy\nGiá 4tr"
+                return [
+                    {
+                        "skip": False,
+                        "uid": uid,
+                        "qid": uid,
+                        "frameId": "",
+                        "scanUid": f"su_{s}",
+                        "rectTop": 200,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "",
+                        "nextDateLabel": "",
+                        "sender": "Sale MG",
+                        "senderUid": "333",
+                        "groupedWithPrev": False,
+                        "domTime": msg_dt.strftime("%H:%M"),
+                        "isGroupTime": False,
+                        "imgSrcs": [],
+                        "albumTileCount": 0,
+                        "videoCount": 0,
+                        "rawText": txt,
+                        "nonQuoteText": txt,
+                        "hasExpandBtn": False,
+                        "hasMedia": False,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                    }
+                ]
+            return None
+
+        page.evaluate = fake_eval
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch.object(
+            ZaloCollector, "_save_message_images", return_value=([], [])
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages([group])
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(step_state["step"], 95)
+        self.assertEqual(len(room_msgs), 95)
+        self.assertFalse(any("MG_OLD" in m["raw_text"] for m in room_msgs))
+        self.assertEqual(collector.last_incomplete_groups, set())
+        self.assertGreater(_db_mod.get_last_scan_time(group), since_time)
+
+    def test_duplicate_listing_skips_photo_viewer_for_attached_media_but_keeps_new_room_viewer(self):
+        from datetime import datetime, timedelta
+        from src.database import VIETNAM_TIMEZONE, compute_hash
+
+        t0 = datetime(2026, 12, 25, 15, 0, 0, tzinfo=VIETNAM_TIMEZONE)
+        group = "NEW HOMES 03 🏡"
+        dup_text = "Mã NH_DUP\nĐịa chỉ: Ngõ 10 Cầu Giấy\nGiá 4tr5"
+        new_text = "Mã NH_NEW\nĐịa chỉ: Ngõ 88 Xuân Thủy\nGiá 5tr2"
+        dup_cli_id = str(int((t0 + timedelta(minutes=5)).timestamp() * 1000))
+        existing_hashes = {compute_hash(dup_text, group, cli_msg_id=dup_cli_id)}
+        existing_cli_ids = {dup_cli_id}
+
+        uid_new_txt = f"bb_msg_id_{int(t0.timestamp() * 1000)}"
+        uid_new_img = f"bb_msg_id_{int((t0 + timedelta(seconds=10)).timestamp() * 1000)}"
+        uid_dup_txt = f"bb_msg_id_{dup_cli_id}"
+        uid_dup_img = f"bb_msg_id_{int((t0 + timedelta(minutes=5, seconds=10)).timestamp() * 1000)}"
+
+        page = FakePage()
+        page.bubbles = [FakeBubble(), FakeBubble(), FakeBubble(), FakeBubble()]
+
+        def fake_eval(script, arg=None):
+            if isinstance(arg, str) and arg.startswith(".message-view"):
+                return [
+                    {
+                        "skip": False,
+                        "uid": uid_new_txt,
+                        "qid": uid_new_txt,
+                        "frameId": "",
+                        "scanUid": "s1",
+                        "rectTop": 100,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "25/12/2026",
+                        "nextDateLabel": "",
+                        "sender": "Sale NH",
+                        "senderUid": "555",
+                        "groupedWithPrev": False,
+                        "domTime": "15:00",
+                        "isGroupTime": False,
+                        "imgSrcs": [],
+                        "albumTileCount": 0,
+                        "videoCount": 0,
+                        "rawText": new_text,
+                        "nonQuoteText": new_text,
+                        "hasExpandBtn": False,
+                        "hasMedia": False,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                    },
+                    {
+                        "skip": False,
+                        "uid": uid_new_img,
+                        "qid": uid_new_img,
+                        "frameId": "",
+                        "scanUid": "s2",
+                        "rectTop": 220,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "25/12/2026",
+                        "nextDateLabel": "",
+                        "sender": "Sale NH",
+                        "senderUid": "555",
+                        "groupedWithPrev": True,
+                        "domTime": "15:00",
+                        "isGroupTime": False,
+                        "imgSrcs": ["https://zalo.example/new_thumb.jpg"],
+                        "albumTileCount": 1,
+                        "videoCount": 0,
+                        "rawText": "",
+                        "nonQuoteText": "",
+                        "hasExpandBtn": False,
+                        "hasMedia": True,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": True,
+                        "plusCount": 3,
+                    },
+                    {
+                        "skip": False,
+                        "uid": uid_dup_txt,
+                        "qid": uid_dup_txt,
+                        "frameId": "",
+                        "scanUid": "s3",
+                        "rectTop": 350,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "25/12/2026",
+                        "nextDateLabel": "",
+                        "sender": "Sale NH",
+                        "senderUid": "555",
+                        "groupedWithPrev": False,
+                        "domTime": "15:05",
+                        "isGroupTime": False,
+                        "imgSrcs": [],
+                        "albumTileCount": 0,
+                        "videoCount": 0,
+                        "rawText": dup_text,
+                        "nonQuoteText": dup_text,
+                        "hasExpandBtn": False,
+                        "hasMedia": False,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                    },
+                    {
+                        "skip": False,
+                        "uid": uid_dup_img,
+                        "qid": uid_dup_img,
+                        "frameId": "",
+                        "scanUid": "s4",
+                        "rectTop": 470,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "25/12/2026",
+                        "nextDateLabel": "",
+                        "sender": "Sale NH",
+                        "senderUid": "555",
+                        "groupedWithPrev": True,
+                        "domTime": "15:05",
+                        "isGroupTime": False,
+                        "imgSrcs": ["https://zalo.example/dup_thumb.jpg"],
+                        "albumTileCount": 1,
+                        "videoCount": 0,
+                        "rawText": "",
+                        "nonQuoteText": "",
+                        "hasExpandBtn": False,
+                        "hasMedia": True,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": True,
+                        "plusCount": 4,
+                    },
+                ]
+            return None
+
+        page.evaluate = fake_eval
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        viewer_calls = []
+
+        def fake_viewer(self_col, **kwargs):
+            viewer_calls.append(kwargs)
+            return ([{"url": "https://zalo.example/new_hd.jpg", "path": "new_hd.jpg"}], [])
+
+        unmatched = []
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch(
+            "src.zalo_collector.get_existing_message_hashes", return_value=existing_hashes
+        ), patch(
+            "src.zalo_collector.get_existing_cli_msg_ids", return_value=existing_cli_ids
+        ), patch(
+            "src.zalo_collector.get_last_scan_time", return_value=t0 - timedelta(hours=1)
+        ), patch(
+            "src.zalo_collector.load_config", return_value={"zalo_hd_images": True}
+        ), patch.object(
+            ZaloCollector,
+            "_save_message_images",
+            side_effect=lambda req, scope, grp, txt, **kw: (
+                ([], [])
+                if kw.get("include_context")
+                else ([{"url": "https://zalo.example/thumb.jpg", "path": "thumb.jpg"}], [])
+            ),
+        ), patch.object(
+            ZaloCollector, "_capture_viewer_hd_images", autospec=True, side_effect=fake_viewer
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            msgs = collector.scan_group_messages(
+                [group],
+                on_unmatched_images=lambda m: unmatched.append(m),
+            )
+
+        room_msgs = [m for m in msgs if m.get("_is_text_candidate")]
+        self.assertEqual(len(room_msgs), 1)
+        self.assertIn("NH_NEW", room_msgs[0]["raw_text"])
+        self.assertEqual([im["path"] for im in room_msgs[0]["images"]], ["new_hd.jpg"])
+        # Photo Viewer chỉ mở đúng 1 lần cho phòng mới NH_NEW, bỏ qua hoàn toàn album của NH_DUP
+        self.assertEqual(len(viewer_calls), 1)
+        self.assertEqual(unmatched, [])
 
     def test_failed_retry_does_not_advance_scan_tracking(self):
         _db_mod.clear_last_scan_time()
@@ -710,6 +1171,100 @@ class CollectorRetryTests(unittest.TestCase):
             )
 
         self.assertIsNone(_db_mod.get_last_scan_time("Nhóm Retry Fail"))
+
+    def test_incomplete_group_hitting_scroll_ceiling_preserves_old_last_scan_time(self):
+        from datetime import datetime, timedelta
+        from src.database import VIETNAM_TIMEZONE
+
+        _db_mod.clear_last_scan_time()
+        now_vn = datetime.now(VIETNAM_TIMEZONE)
+        old_scan_dt = now_vn - timedelta(hours=3)
+        group = "Nhóm Chưa Tới Mốc"
+        _db_mod.set_last_scan_time(group, old_scan_dt, allow_rollback=True)
+
+        page = FakePage()
+        step_state = {"step": 0, "st": 900000}
+        page.bubbles = [FakeBubble()]
+
+        def fake_eval(script, arg=None):
+            if "anchorTop" in script:
+                step_state["step"] += 1
+                before = step_state["st"]
+                step_state["st"] = max(100, before - 500)
+                return {"before": before, "after": step_state["st"], "step": 500}
+            if "topKey" in script:
+                return {
+                    "count": 1,
+                    "topKey": f"k_{step_state['step']}",
+                    "sh": 1000000,
+                    "st": step_state["st"],
+                }
+            if "scrollHeight" in script and arg is None:
+                return {"scrollTop": step_state["st"], "scrollHeight": 1000000, "clientHeight": 867}
+            if isinstance(arg, str) and arg.startswith(".message-view"):
+                s = step_state["step"]
+                # Mọi tin đều vẫn mới hơn old_scan_dt -> chạm trần scroll_attempts mà chưa tới mốc cũ
+                msg_dt = now_vn - timedelta(seconds=s + 1)
+                uid = f"bb_msg_id_{int(msg_dt.timestamp() * 1000)}"
+                txt = f"Mã INC{s}\nĐịa chỉ: Ngõ {s + 1} Cầu Giấy\nGiá 4tr"
+                return [
+                    {
+                        "skip": False,
+                        "uid": uid,
+                        "qid": uid,
+                        "frameId": "",
+                        "scanUid": f"inc_{s}",
+                        "rectTop": 200,
+                        "inViewport": True,
+                        "inScanBand": True,
+                        "dateLabel": "",
+                        "nextDateLabel": "",
+                        "sender": "Sale INC",
+                        "senderUid": "777",
+                        "groupedWithPrev": False,
+                        "domTime": msg_dt.strftime("%H:%M"),
+                        "isGroupTime": False,
+                        "imgSrcs": [],
+                        "albumTileCount": 0,
+                        "videoCount": 0,
+                        "rawText": txt,
+                        "nonQuoteText": txt,
+                        "hasExpandBtn": False,
+                        "hasMedia": False,
+                        "allImgsReady": True,
+                        "hasSticker": False,
+                        "hasPlusOverlay": False,
+                        "plusCount": 0,
+                    }
+                ]
+            return None
+
+        page.evaluate = fake_eval
+        browser = MagicMock()
+        browser.pages = [page]
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        sync_playwright = MagicMock()
+        sync_playwright.return_value.__enter__.return_value = playwright
+        playwright_module = types.ModuleType("playwright")
+        playwright_module.__path__ = []
+        sync_module = types.ModuleType("playwright.sync_api")
+        sync_module.sync_playwright = sync_playwright
+
+        with patch.dict(
+            sys.modules,
+            {"playwright": playwright_module, "playwright.sync_api": sync_module},
+        ), patch("src.zalo_collector.time.sleep"), patch.object(
+            ZaloCollector, "_wait_page_ms"
+        ), patch.object(
+            ZaloCollector, "_save_message_images", return_value=([], [])
+        ):
+            collector = ZaloCollector.__new__(ZaloCollector)
+            collector.headless = False
+            collector.scan_group_messages([group])
+
+        self.assertIn(group, collector.last_incomplete_groups)
+        self.assertEqual(_db_mod.get_last_scan_time(group), old_scan_dt)
 
 
 if __name__ == "__main__":
