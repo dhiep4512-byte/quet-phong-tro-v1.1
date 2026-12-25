@@ -932,6 +932,36 @@ Liên hệ: 0909123456 xem phòng trực tiếp."""
         self.assertEqual(format_combined_fee_display("35000/số/khối"), "35k/số/khối")
         self.assertEqual(format_combined_fee_display("120000/người"), "120k/người")
         self.assertEqual(format_combined_fee_display("150000/người"), "150k/người")
+        self.assertEqual(format_combined_fee_display("35000"), "35k")
+        self.assertEqual(format_combined_fee_display("150000"), "150k")
+
+    def test_extracts_water_internet_and_common_service_without_unit_slash(self):
+        from src.google_sheets import _extract_room_column_value
+        from src.local_processor import format_combined_fee_display, format_fee_k
+
+        res = self.processor.extract_room_info(
+            "Địa chỉ: 123 Cầu Giấy\n"
+            "Giá 4tr\n"
+            "dịch vụ chung 150k\n"
+            "nước 35k\n"
+            "net 100k"
+        )
+        details = res["listing_details"]
+        self.assertEqual(details["common_service_fee"], 150000)
+        self.assertEqual(details["common_service_unit"], "")
+        self.assertEqual(details["common_service"], "150000")
+        self.assertEqual(details["water_fee"], 35000)
+        self.assertEqual(details["water_unit"], "")
+        self.assertEqual(details["water"], "35000")
+        self.assertEqual(details["internet_fee"], 100000)
+
+        # Kiểm tra hiển thị dạng 'k' trên bảng và Google Sheets
+        self.assertEqual(format_combined_fee_display(details["common_service"]), "150k")
+        self.assertEqual(format_combined_fee_display(details["water"]), "35k")
+        self.assertEqual(format_fee_k(details["internet_fee"]), "100k")
+        self.assertEqual(_extract_room_column_value(res, "common_service"), "150k")
+        self.assertEqual(_extract_room_column_value(res, "water"), "35k")
+        self.assertEqual(_extract_room_column_value(res, "internet_fee"), "100k")
 
 
 if __name__ == "__main__":

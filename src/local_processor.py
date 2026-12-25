@@ -1204,6 +1204,17 @@ def _extract_fee(label: str, raw_text: str) -> Tuple[int, str]:
     return _amount_to_vnd(match.group(1)), match.group(2).strip(".")
 
 
+def _extract_fee_amount(label: str, raw_text: str) -> int:
+    """Trích xuất mức phí có đơn vị tiền (k, đ, d) khi bài đăng không ghi '/đơn vị'."""
+    match = re.search(
+        rf"(?<!\w)(?:{label})\s*:?\s*"
+        r"([\d.,]+\s*(?:k\s*\d{0,3}|đ|d))(?=\s|$|[,.;()\-/])",
+        raw_text,
+        re.IGNORECASE,
+    )
+    return _amount_to_vnd(match.group(1)) if match else 0
+
+
 def _fee_unit(unit: str) -> str:
     norm_unit = _normalize(unit).strip(".")
     if norm_unit in {"n", "ng", "1n", "1ng", "nguoi"} or norm_unit.startswith("ng"):
@@ -1534,12 +1545,21 @@ def _extract_listing_details(raw_text: str, address: str) -> Dict[str, Any]:
         if m_elec:
             electric_fee = _amount_to_vnd(m_elec.group(1))
     water_fee, water_unit = _extract_fee("nước", raw_text)
+    if not water_fee:
+        water_fee = _extract_fee_amount("nước", raw_text)
     normalized_water_unit = _fee_unit(water_unit) if water_unit else ""
-    internet_fee, _ = _extract_fee(r"(?:mạng|net|wifi|internet)", raw_text)
-    common_fee, common_unit = _extract_fee(
-        r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|phí dịch vụ(?:\s*,\s*vệ sinh(?:\s*,\s*điện chung)?)?|dịch vụ|dich vu|dvu|dv|mg\s*&\s*vs(?:\s*&\s*dvc)?)",
-        raw_text,
+    internet_label = r"(?:mạng|net|wifi|internet)"
+    internet_fee, _ = _extract_fee(internet_label, raw_text)
+    if not internet_fee:
+        internet_fee = _extract_fee_amount(internet_label, raw_text)
+    common_label = (
+        r"(?:dịch vụ chung|d[iị]ch vu chung|dv chung|dvc|pdv|phí dv|"
+        r"phí dịch vụ(?:\s*,\s*vệ sinh(?:\s*,\s*điện chung)?)?|"
+        r"dịch vụ|dich vu|dvu|dv|mg\s*&\s*vs(?:\s*&\s*dvc)?)"
     )
+    common_fee, common_unit = _extract_fee(common_label, raw_text)
+    if not common_fee:
+        common_fee = _extract_fee_amount(common_label, raw_text)
     normalized_common_unit = _fee_unit(common_unit) if common_unit else ""
     washing_fee, _ = _extract_fee(
         r"(?:(?:phí\s*)?máy giặt(?:\s*[,/&]\s*máy sấy|\s*sấy)?|giặt\s*sấy)(?:\s*(?:chung|riêng))?",
