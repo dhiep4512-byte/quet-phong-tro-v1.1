@@ -1731,6 +1731,241 @@ class ZaloViewerHdCaptureTests(unittest.TestCase):
         self.assertEqual(imgs, [])
         self.assertEqual(errs, [])
 
+    def test_capture_viewer_skips_video_tile_when_opening_album(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        video_tile_img = MagicMock()
+        video_tile_img.count.return_value = 1
+        photo_tile_img = MagicMock()
+        photo_tile_img.count.return_value = 1
+
+        imgs_loc = MagicMock()
+        imgs_loc.count.return_value = 2
+        imgs_loc.first = video_tile_img
+        imgs_loc.nth.side_effect = lambda idx: photo_tile_img if idx == 1 else video_tile_img
+
+        bubble = MagicMock()
+        bubble.locator.return_value = imgs_loc
+        bubble.evaluate.return_value = 1  # tile 0 là video, tile 1 là ảnh thật
+
+        viewer_root = MagicMock()
+        viewer_root.count.return_value = 1
+        viewer_root.evaluate.return_value = {
+            "mainSrc": "blob:https://chat.zalo.me/hd-photo-1",
+            "mainId": "img-101-IMAGE_VIEWER",
+            "natW": 1920,
+            "natH": 2560,
+            "complete": True,
+            "thumbUrls": [],
+            "hasVideo": False,
+        }
+        close_btn = MagicMock()
+        close_btn.count.return_value = 0
+
+        def page_locator(sel):
+            loc = MagicMock()
+            loc.first = close_btn if "STR_CLOSE" in sel else viewer_root
+            return loc
+
+        page = MagicMock()
+        page.request = MagicMock()
+        page.locator.side_effect = page_locator
+        page.evaluate.return_value = False
+
+        hd_img = {
+            "url": "",
+            "source_url": "blob:https://chat.zalo.me/hd-photo-1",
+            "path": f"data/zalo_images/{'e' * 64}.jpg",
+        }
+        with patch.object(
+            collector, "_save_message_images", return_value=([hd_img], [])
+        ), patch.object(collector, "_wait_page_ms"):
+            imgs, errs = collector._capture_viewer_hd_images(
+                page=page,
+                v_bubble=bubble,
+                group_name="NHÓM TEST",
+                v_text="Album có video đầu",
+                expected_count=1,
+                video_count=1,
+                max_room_imgs=12,
+                viewer_seen_img_hashes=set(),
+                own_bubble_hashes=set(),
+            )
+
+        self.assertEqual(errs, [])
+        self.assertEqual(imgs, [hd_img])
+        photo_tile_img.click.assert_called_once()
+        video_tile_img.click.assert_not_called()
+
+    def test_capture_viewer_skips_video_slide_with_poster_and_continues_to_hd_photos(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        bubble, _ = self._make_mock_bubble(img_count=1)
+
+        viewer_root = MagicMock()
+        viewer_root.count.return_value = 1
+        viewer_root.evaluate.side_effect = [
+            # Slide 0: video có kèm ảnh poster 720x1280
+            {
+                "mainSrc": "blob:https://chat.zalo.me/video-poster",
+                "mainId": "vid-poster-IMAGE_VIEWER",
+                "natW": 720,
+                "natH": 1280,
+                "complete": True,
+                "thumbUrls": [],
+                "hasVideo": True,
+            },
+            # Slide 1: ảnh HD thật sau khi bấm Next qua video
+            {
+                "mainSrc": "blob:https://chat.zalo.me/hd-after-video",
+                "mainId": "img-202-IMAGE_VIEWER",
+                "natW": 2560,
+                "natH": 1920,
+                "complete": True,
+                "thumbUrls": [],
+                "hasVideo": False,
+            },
+        ]
+        close_btn = MagicMock()
+        close_btn.count.return_value = 0
+
+        def page_locator(sel):
+            loc = MagicMock()
+            loc.first = close_btn if "STR_CLOSE" in sel else viewer_root
+            return loc
+
+        page = MagicMock()
+        page.request = MagicMock()
+        page.locator.side_effect = page_locator
+        # Giả lập bấm được nút Next khi gặp video
+        page.evaluate.return_value = True
+
+        hd_img = {
+            "url": "",
+            "source_url": "blob:https://chat.zalo.me/hd-after-video",
+            "path": f"data/zalo_images/{'f' * 64}.jpg",
+        }
+        with patch.object(
+            collector, "_save_message_images", return_value=([hd_img], [])
+        ), patch.object(collector, "_wait_page_ms"):
+            imgs, errs = collector._capture_viewer_hd_images(
+                page=page,
+                v_bubble=bubble,
+                group_name="NHÓM TEST",
+                v_text="Album có video giữa",
+                expected_count=1,
+                video_count=0,
+                max_room_imgs=12,
+                viewer_seen_img_hashes=set(),
+                own_bubble_hashes=set(),
+            )
+
+        self.assertEqual(errs, [])
+        self.assertEqual(imgs, [hd_img])
+        # Đã ưu tiên gọi nút Next (prefer_button=True) để vượt qua slide video
+        self.assertTrue(
+            any(call.args and len(call.args) >= 2 and call.args[1] is True for call in page.evaluate.call_args_list)
+        )
+
+    def test_capture_viewer_waits_multi_poll_for_preview_to_hd_upgrade_across_slides(self):
+        collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
+        bubble, _ = self._make_mock_bubble(img_count=1)
+
+        viewer_root = MagicMock()
+        viewer_root.count.return_value = 1
+        # Slide 0: trả preview 827x620 trong 4 lần poll (~320ms), lần thứ 5 nâng lên 2560x1920 HD
+        # Slide 1: trả preview 828x620 trong 5 lần poll (~400ms), lần thứ 6 nâng lên 2560x1920 HD
+        slide0_preview = {
+            "mainSrc": "blob:https://chat.zalo.me/preview-0",
+            "mainId": "img-0-IMAGE_VIEWER",
+            "natW": 827,
+            "natH": 620,
+            "complete": True,
+            "thumbUrls": [],
+            "hasVideo": False,
+        }
+        slide0_hd = {
+            "mainSrc": "blob:https://chat.zalo.me/hd-0",
+            "mainId": "img-0-IMAGE_VIEWER",
+            "natW": 2560,
+            "natH": 1920,
+            "complete": True,
+            "thumbUrls": [],
+            "hasVideo": False,
+        }
+        slide1_preview = {
+            "mainSrc": "blob:https://chat.zalo.me/preview-1",
+            "mainId": "img-1-IMAGE_VIEWER",
+            "natW": 828,
+            "natH": 620,
+            "complete": True,
+            "thumbUrls": [],
+            "hasVideo": False,
+        }
+        slide1_hd = {
+            "mainSrc": "blob:https://chat.zalo.me/hd-1",
+            "mainId": "img-1-IMAGE_VIEWER",
+            "natW": 2560,
+            "natH": 1920,
+            "complete": True,
+            "thumbUrls": [],
+            "hasVideo": False,
+        }
+        viewer_root.evaluate.side_effect = [
+            slide0_preview,
+            slide0_preview,
+            slide0_preview,
+            slide0_preview,
+            slide0_hd,
+            slide1_preview,
+            slide1_preview,
+            slide1_preview,
+            slide1_preview,
+            slide1_preview,
+            slide1_hd,
+        ]
+        close_btn = MagicMock()
+        close_btn.count.return_value = 0
+
+        def page_locator(sel):
+            loc = MagicMock()
+            loc.first = close_btn if "STR_CLOSE" in sel else viewer_root
+            return loc
+
+        page = MagicMock()
+        page.request = MagicMock()
+        page.locator.side_effect = page_locator
+        page.evaluate.return_value = False
+
+        hd_img_0 = {
+            "url": "",
+            "source_url": "blob:https://chat.zalo.me/hd-0",
+            "path": f"data/zalo_images/{'1' * 64}.jpg",
+        }
+        hd_img_1 = {
+            "url": "",
+            "source_url": "blob:https://chat.zalo.me/hd-1",
+            "path": f"data/zalo_images/{'2' * 64}.jpg",
+        }
+        with patch.object(
+            collector,
+            "_save_message_images",
+            side_effect=[([hd_img_0], []), ([hd_img_1], [])],
+        ), patch.object(collector, "_wait_page_ms"):
+            imgs, errs = collector._capture_viewer_hd_images(
+                page=page,
+                v_bubble=bubble,
+                group_name="NHÓM TEST",
+                v_text="Album nâng HD chậm",
+                expected_count=2,
+                video_count=0,
+                max_room_imgs=12,
+                viewer_seen_img_hashes=set(),
+                own_bubble_hashes=set(),
+            )
+
+        self.assertEqual(errs, [])
+        self.assertEqual(imgs, [hd_img_0, hd_img_1])
+        self.assertEqual(viewer_root.evaluate.call_count, 11)
+
     def test_scan_replaces_lowres_thumbnails_with_viewer_hd_images(self):
         collector = zalo_collector.ZaloCollector.__new__(zalo_collector.ZaloCollector)
         collector.headless = True

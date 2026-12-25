@@ -471,6 +471,59 @@ class ZaloCollector:
             include_context=include_context,
         )
 
+    @staticmethod
+    def _advance_viewer_slide(page, prefer_button: bool = False) -> None:
+        """Chuyển sang ảnh tiếp theo trong Photo Viewer (ưu tiên nút Next khi gặp video hoặc ArrowRight bị kẹt)."""
+        clicked_next = False
+        if callable(getattr(page, "evaluate", None)):
+            try:
+                res = page.evaluate(
+                    """(preferBtn) => {
+                        const ae = document.activeElement;
+                        if (ae && (ae.tagName === 'VIDEO' || (ae.closest && ae.closest('video, [class*="video"]')))) {
+                            try { ae.blur(); } catch (e) {}
+                        }
+                        if (!preferBtn) return false;
+                        const viewer = document.querySelector(
+                            ".photo-player-container, .imageShow, .photo-viewer, [class*='image-viewer'], .image-show"
+                        ) || document;
+                        const nextSelectors = [
+                            "[data-translate-title='STR_NEXT']",
+                            "[title='Tiếp']",
+                            "[title='Next']",
+                            ".image-show__arrow--right",
+                            ".image-show__btn-next",
+                            ".photo-viewer [class*='next']",
+                            ".imageShow [class*='next']",
+                            "[class*='image-viewer'] [class*='next']",
+                            "[class*='photo-player'] [class*='next']",
+                            "[class*='arrow-right']",
+                            ".btn-next",
+                        ];
+                        for (const sel of nextSelectors) {
+                            const candidates = Array.from(viewer.querySelectorAll(sel));
+                            for (const btn of candidates) {
+                                if (!btn || (btn.closest && btn.closest('[class*="thumb"]'))) continue;
+                                const r = btn.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) {
+                                    const st = getComputedStyle(btn);
+                                    if (st.display !== 'none' && st.visibility !== 'hidden' && st.pointerEvents !== 'none') {
+                                        btn.click();
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        return false;
+                    }""",
+                    bool(prefer_button),
+                )
+                clicked_next = res is True
+            except Exception:
+                clicked_next = False
+        if not clicked_next:
+            page.keyboard.press("ArrowRight")
+
     def _capture_viewer_hd_images(
         self,
         page,
@@ -494,8 +547,43 @@ class ZaloCollector:
                 ".album__item img, .photo-item img, .picture-item img, "
                 ".chat-image img, div.picture img, [data-component='photo'] img, img.zimg-el"
             )
-            if media_imgs_loc.count() > 0:
+            media_count = media_imgs_loc.count()
+            if media_count > 0:
                 first_img = media_imgs_loc.first
+                if media_count > 1:
+                    try:
+                        non_video_idx = v_bubble.evaluate(
+                            """(el) => {
+                                const imgs = Array.from(el.querySelectorAll(
+                                    '.album__item img, .photo-item img, .picture-item img, ' +
+                                    '.chat-image img, div.picture img, [data-component="photo"] img, img.zimg-el'
+                                ));
+                                const isVideoTile = (img) => {
+                                    const tile = img.closest(
+                                        '.album__item, .photo-item, .picture-item, .chat-image, div.picture, [data-component="photo"]'
+                                    );
+                                    if (!tile) return false;
+                                    if (tile.querySelector('video, [class*="video"], [class*="play-icon"], [class*="btn-play"], .fa-play')) {
+                                        return true;
+                                    }
+                                    const txt = (tile.innerText || '').trim();
+                                    if (/\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b/.test(txt)) {
+                                        return true;
+                                    }
+                                    return false;
+                                };
+                                for (let i = 0; i < imgs.length; i++) {
+                                    if (!isVideoTile(imgs[i])) return i;
+                                }
+                                return 0;
+                            }"""
+                        )
+                        if isinstance(non_video_idx, int) and 0 < non_video_idx < media_count:
+                            candidate_img = media_imgs_loc.nth(non_video_idx)
+                            if candidate_img.count() > 0:
+                                first_img = candidate_img
+                    except Exception:
+                        pass
             else:
                 first_img = v_bubble.locator("img").first
             if first_img.count() == 0:
@@ -515,7 +603,12 @@ class ZaloCollector:
         skipped_videos = 0
         traversed_items = 0
         viewer_opened = False
+        album_has_hd = False
+        consecutive_sub1024_slides = 0
         album_native_sub1024 = False
+        captured_dims = []
+        stop_reason = "completed"
+        started_at = time.time()
 
         try:
             try:
@@ -537,9 +630,11 @@ class ZaloCollector:
                 ".photo-viewer, [class*='image-viewer'], .image-show"
             ).first
             if viewer_root.count() == 0:
+                stop_reason = "no_viewer_root"
                 return hd_images, hd_errors
 
-            for _slide_idx in range(slide_limit):
+            max_skipped_videos = max(extra_videos, 3) + 2
+            for _slide_idx in range(slide_limit + max_skipped_videos + 4):
                 if len(hd_images) >= target_items or traversed_items >= slide_limit:
                     break
                 cur_main_src = ""
@@ -548,10 +643,13 @@ class ZaloCollector:
                 cur_nat_h = 0
                 thumb_urls = set()
                 slide_has_video = False
-                upgrade_waited = False
+                upgrade_started_at = None
+                upgrade_polls = 0
+                max_upgrade_polls = 0
                 pre_upgrade_src = ""
                 pre_upgrade_dim = 0
-                poll_deadline = time.time() + 1.5
+                slide_start = time.time()
+                poll_deadline = slide_start + 1.8
                 while True:
                     cur_complete = False
                     try:
@@ -596,7 +694,12 @@ class ZaloCollector:
                                         }
                                     }
                                 }
-                                const hasVideo = !!vr.querySelector('video');
+                                const vids = Array.from(vr.querySelectorAll('video'));
+                                const hasVideo = vids.some((v) => {
+                                    if (v.closest && v.closest('[class*="thumb"]')) return false;
+                                    const r = v.getBoundingClientRect();
+                                    return (r.width === 0 && r.height === 0) ? true : (r.width > 80 && r.height > 80);
+                                });
                                 if (!chosen) {
                                     return {
                                         mainSrc: '',
@@ -634,6 +737,9 @@ class ZaloCollector:
                         cur_main_src = ""
                         cur_complete = False
 
+                    if slide_has_video:
+                        break
+
                     is_new_slide = (
                         _slide_idx == 0
                         or (cur_main_src and cur_main_src != last_main_src)
@@ -642,33 +748,59 @@ class ZaloCollector:
                     is_ready = bool(cur_main_src) and cur_complete and (cur_nat_w > 0 or not isinstance(vr_info, dict)) and is_new_slide
                     if is_ready:
                         cur_max_dim = max(cur_nat_w, cur_nat_h)
-                        # Chờ ngắn ~180ms nếu ảnh còn nhỏ <= 1024px phòng trường hợp Zalo hoán đổi preview -> blob HD;
-                        # nếu ảnh đầu tiên xác nhận độ phân giải gốc của album vốn <= 1024px thì không phạt lặp lại cho các ảnh sau.
-                        if cur_max_dim <= 1024 and cur_nat_w > 0 and not album_native_sub1024:
-                            if not upgrade_waited:
-                                upgrade_waited = True
-                                pre_upgrade_src = cur_main_src
-                                pre_upgrade_dim = cur_max_dim
-                                self._wait_page_ms(page, 180)
-                                continue
-                            if cur_main_src == pre_upgrade_src and cur_max_dim == pre_upgrade_dim:
-                                album_native_sub1024 = True
-                        break
-                    if slide_has_video and not cur_main_src:
+                        if cur_max_dim > 1024:
+                            album_has_hd = True
+                            consecutive_sub1024_slides = 0
+                            album_native_sub1024 = False
+                            break
+                        if cur_nat_w > 0:
+                            # Chờ Zalo hoán đổi preview/thumbnail -> ảnh HD gốc theo ngưỡng động:
+                            # - Thumbnail <= 480px: luôn chờ tối đa 1.4s (không bao giờ đánh dấu native sub-1024)
+                            # - Album đã xác nhận có ảnh HD (> 1024px): chờ tối đa 1.2s cho ảnh tiếp theo lên HD
+                            # - Album chưa rõ độ phân giải gốc: chờ tối đa 0.9s; chỉ bỏ chờ sau 2 ảnh liên tiếp vốn <= 1024px
+                            if cur_max_dim <= 480:
+                                budget_ms = 1400
+                            elif album_has_hd:
+                                budget_ms = 1200
+                            elif not album_native_sub1024:
+                                budget_ms = 900
+                            else:
+                                budget_ms = 0
+                            if budget_ms > 0:
+                                if upgrade_started_at is None:
+                                    upgrade_started_at = time.time()
+                                    pre_upgrade_src = cur_main_src
+                                    pre_upgrade_dim = cur_max_dim
+                                    max_upgrade_polls = max(1, budget_ms // 80)
+                                elif cur_main_src != pre_upgrade_src or cur_max_dim > pre_upgrade_dim:
+                                    pre_upgrade_src = cur_main_src
+                                    pre_upgrade_dim = cur_max_dim
+                                elapsed_upgrade_ms = (time.time() - upgrade_started_at) * 1000.0
+                                if upgrade_polls < max_upgrade_polls and elapsed_upgrade_ms < budget_ms:
+                                    upgrade_polls += 1
+                                    self._wait_page_ms(page, 80)
+                                    continue
+                                if cur_max_dim > 480 and not album_has_hd:
+                                    consecutive_sub1024_slides += 1
+                                    if consecutive_sub1024_slides >= 2:
+                                        album_native_sub1024 = True
                         break
                     if time.time() >= poll_deadline:
                         break
                     self._wait_page_ms(page, 50)
 
-                if slide_has_video and not cur_main_src:
+                if slide_has_video:
                     skipped_videos += 1
-                    traversed_items += 1
+                    if skipped_videos > max_skipped_videos:
+                        stop_reason = "too_many_videos"
+                        break
                     if len(hd_images) >= target_items or traversed_items >= slide_limit:
                         break
                     try:
-                        page.keyboard.press("ArrowRight")
-                        self._wait_page_ms(page, 70)
+                        self._advance_viewer_slide(page, prefer_button=True)
+                        self._wait_page_ms(page, 120)
                     except Exception:
+                        stop_reason = "advance_error"
                         break
                     continue
 
@@ -677,14 +809,26 @@ class ZaloCollector:
                     if same_as_last:
                         unchanged_steps += 1
                         if unchanged_steps >= 2:
+                            stop_reason = "unchanged_slide"
                             break
+                        try:
+                            self._advance_viewer_slide(page, prefer_button=True)
+                            self._wait_page_ms(page, 120)
+                        except Exception:
+                            stop_reason = "advance_error"
+                            break
+                        continue
                     else:
                         if cur_main_src in seen_main_srcs and _slide_idx > 0:
+                            stop_reason = "seen_src_loop"
                             break
                         seen_main_srcs.add(cur_main_src)
                         unchanged_steps = 0
                         last_main_src = cur_main_src
                         last_main_id = cur_main_id
+
+                if cur_nat_w > 0 or cur_nat_h > 0:
+                    captured_dims.append(max(cur_nat_w, cur_nat_h))
 
                 s_imgs, s_errs = self._save_message_images(
                     page.request,
@@ -717,17 +861,19 @@ class ZaloCollector:
                         if v_hash:
                             viewer_seen_img_hashes.add(v_hash)
                 if crossed_to_other_room:
+                    stop_reason = "crossed_other_room"
                     break
                 traversed_items += 1
                 if len(hd_images) >= target_items or traversed_items >= slide_limit:
                     break
                 try:
-                    page.keyboard.press("ArrowRight")
+                    self._advance_viewer_slide(page, prefer_button=False)
                     self._wait_page_ms(page, 70)
                 except Exception:
+                    stop_reason = "advance_error"
                     break
-        except Exception:
-            pass
+        except Exception as viewer_err:
+            stop_reason = f"exception:{type(viewer_err).__name__}"
         finally:
             if viewer_opened:
                 try:
@@ -758,6 +904,14 @@ class ZaloCollector:
                         )
                 except Exception:
                     pass
+            _elapsed_ms = int((time.time() - started_at) * 1000)
+            _min_dim = min(captured_dims) if captured_dims else 0
+            _max_dim = max(captured_dims) if captured_dims else 0
+            _log_scan_trace(
+                f"  [viewer_hd] group='{group_name}' hd={len(hd_images)}/{target_items} "
+                f"skip_vid={skipped_videos} dim={_min_dim}..{_max_dim} "
+                f"reason={stop_reason} ms={_elapsed_ms}"
+            )
         return hd_images, hd_errors
 
     def launch_for_login(self) -> Dict[str, Any]:
