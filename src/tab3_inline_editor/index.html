@@ -1,7 +1,19 @@
 <!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"></head>
-<body style="margin:0;padding:0;overflow:hidden;">
+<body style="margin:0;padding:0;overflow:hidden;font-family:sans-serif;">
+<div id="toolbar" style="display:flex;align-items:center;gap:8px;padding:4px 0;">
+    <button id="btn-toggle-edit" type="button" style="padding:6px 12px;border-radius:6px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;font-size:13px;font-weight:600;cursor:pointer;">
+        🔓 Mở khóa sửa bảng (phím X)
+    </button>
+    <button id="btn-save-edit" type="button" style="display:none;padding:6px 12px;border-radius:6px;border:none;background:#16a34a;color:#fff;font-size:13px;font-weight:600;cursor:pointer;">
+        💾 Lưu &amp; khóa bảng (Esc → S)
+    </button>
+    <button id="btn-cancel-edit" type="button" style="display:none;padding:6px 12px;border-radius:6px;border:1px solid #cbd5e1;background:#fff;color:#475569;font-size:13px;font-weight:500;cursor:pointer;">
+        ↩️ Hủy
+    </button>
+    <span id="status-hint" style="font-size:12px;color:#64748b;"></span>
+</div>
 <script>
 (function() {
     function postToStreamlit(type, data) {
@@ -9,16 +21,42 @@
     }
 
     postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
-    postToStreamlit("streamlit:setFrameHeight", { height: 0 });
+    postToStreamlit("streamlit:setFrameHeight", { height: 42 });
 
-    const doc = window.parent.document;
+    let doc = null;
+    try {
+        doc = window.parent.document;
+    } catch (err) {
+        doc = document;
+    }
 
-    // Always update the save sender to point to the currently mounted component iframe
+    const btnToggle = document.getElementById('btn-toggle-edit');
+    const btnSave = document.getElementById('btn-save-edit');
+    const btnCancel = document.getElementById('btn-cancel-edit');
+    const statusHint = document.getElementById('status-hint');
+
+    function syncToolbarUI(enabled) {
+        if (enabled) {
+            btnToggle.style.display = 'none';
+            btnSave.style.display = 'inline-block';
+            btnCancel.style.display = 'inline-block';
+            statusHint.textContent = 'Đang mở khóa — bấm vào ô để sửa, xong nhấn Esc rồi S hoặc bấm Lưu.';
+            statusHint.style.color = '#2563eb';
+        } else {
+            btnToggle.style.display = 'inline-block';
+            btnSave.style.display = 'none';
+            btnCancel.style.display = 'none';
+            statusHint.textContent = '';
+        }
+    }
+
+    // Always update the save sender and UI syncer to point to the currently mounted component iframe
     doc._tab3SendSave = function(changes) {
         postToStreamlit("streamlit:setComponentValue", {
             value: { ts: Date.now(), changes: changes }
         });
     };
+    doc._tab3SyncToolbarUI = syncToolbarUI;
 
     function showBadge(text, bg) {
         let badge = doc.getElementById('tab3-edit-badge');
@@ -33,8 +71,16 @@
         badge.style.display = 'block';
     }
 
-    function setEditMode(enabled) {
+    function hideBadge() {
+        const badge = doc.getElementById('tab3-edit-badge');
+        if (badge) badge.style.display = 'none';
+    }
+
+    function setEditMode(enabled, showLockToast) {
         doc._tab3EditMode = enabled;
+        if (typeof doc._tab3SyncToolbarUI === 'function') {
+            doc._tab3SyncToolbarUI(enabled);
+        }
         const table = doc.getElementById('tab3-rooms-table');
         if (!table) return;
         const cells = table.querySelectorAll('td[data-editable="true"]');
@@ -45,19 +91,107 @@
         });
         if (enabled) {
             showBadge('🔓 Đang sửa bảng (nhấn Esc rồi S để lưu & khóa)', '#2563eb');
-        } else {
+        } else if (showLockToast !== false) {
             showBadge('🔒 Đã lưu & khóa bảng', '#16a34a');
             setTimeout(() => {
-                const b = doc.getElementById('tab3-edit-badge');
-                if (b && !doc._tab3EditMode) b.style.display = 'none';
+                if (!doc._tab3EditMode) hideBadge();
             }, 2200);
+        } else {
+            hideBadge();
         }
     }
 
-    // Bind document-level listeners only once, delegating save through doc._tab3SendSave
-    if (doc._tab3EditKeyBoundV2) return;
-    doc._tab3EditKeyBoundV2 = true;
-    doc._tab3EditMode = false;
+    function saveAndLock() {
+        const table = doc.getElementById('tab3-rooms-table');
+        const changes = {};
+        if (table) {
+            table.querySelectorAll('td[data-editable="true"]').forEach(td => {
+                const orig = td.getAttribute('data-orig') || '';
+                const cur = td.innerText.trim();
+                if (cur !== orig) {
+                    const rid = td.getAttribute('data-room-id');
+                    const col = td.getAttribute('data-col');
+                    if (!changes[rid]) changes[rid] = {};
+                    changes[rid][col] = cur;
+                    td.setAttribute('data-orig', cur);
+                }
+            });
+        }
+        setEditMode(false, true);
+        if (Object.keys(changes).length > 0 && typeof doc._tab3SendSave === 'function') {
+            doc._tab3SendSave(changes);
+        }
+    }
+
+    function cancelAndLock() {
+        const table = doc.getElementById('tab3-rooms-table');
+        if (table) {
+            table.querySelectorAll('td[data-editable="true"]').forEach(td => {
+                td.innerText = td.getAttribute('data-orig') || '';
+            });
+        }
+        setEditMode(false, false);
+    }
+
+    doc._tab3SetEditMode = setEditMode;
+    doc._tab3SaveAndLock = saveAndLock;
+    doc._tab3CancelAndLock = cancelAndLock;
+
+    btnToggle.addEventListener('click', function() {
+        setEditMode(true, false);
+    });
+    btnSave.addEventListener('click', function() {
+        saveAndLock();
+    });
+    btnCancel.addEventListener('click', function() {
+        cancelAndLock();
+    });
+
+    // Re-sync edit mode with actual DOM state whenever component mounts/re-renders
+    const existingTable = doc.getElementById('tab3-rooms-table');
+    const hasEditableNow = !!(existingTable && existingTable.querySelector('td[contenteditable="true"]'));
+    doc._tab3EditMode = hasEditableNow;
+    syncToolbarUI(hasEditableNow);
+    if (!hasEditableNow) {
+        hideBadge();
+    }
+
+    function handleKeydown(e) {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        const active = doc.activeElement;
+        const inInput = active && (
+            active.tagName === 'INPUT' ||
+            active.tagName === 'TEXTAREA' ||
+            active.isContentEditable
+        );
+        if (e.key === 'Escape' && active && active.isContentEditable) {
+            active.blur();
+            return;
+        }
+        if (inInput) return;
+        const key = (e.key || '').toLowerCase();
+        const code = e.code || '';
+        const isX = key === 'x' || code === 'KeyX';
+        const isS = key === 's' || code === 'KeyS';
+        if (isX && !doc._tab3EditMode) {
+            e.preventDefault();
+            if (typeof doc._tab3SetEditMode === 'function') {
+                doc._tab3SetEditMode(true, false);
+            }
+        } else if (isS && doc._tab3EditMode) {
+            e.preventDefault();
+            if (typeof doc._tab3SaveAndLock === 'function') {
+                doc._tab3SaveAndLock();
+            }
+        }
+    }
+
+    // Bind iframe window keydown in case focus is inside this component iframe
+    window.addEventListener('keydown', handleKeydown);
+
+    // Bind document-level listeners only once on parent document
+    if (doc._tab3EditKeyBoundV3) return;
+    doc._tab3EditKeyBoundV3 = true;
 
     doc.addEventListener('click', function(e) {
         const td = e.target && e.target.closest ? e.target.closest('#tab3-rooms-table tbody td') : null;
@@ -75,45 +209,7 @@
         doc._tab3SelectedRow = tr;
     });
 
-    doc.addEventListener('keydown', function(e) {
-        const active = doc.activeElement;
-        const inInput = active && (
-            active.tagName === 'INPUT' ||
-            active.tagName === 'TEXTAREA' ||
-            active.isContentEditable
-        );
-        if (e.key === 'Escape' && active && active.isContentEditable) {
-            active.blur();
-            return;
-        }
-        if (inInput) return;
-        const key = (e.key || '').toLowerCase();
-        if (key === 'x' && !doc._tab3EditMode) {
-            e.preventDefault();
-            setEditMode(true);
-        } else if (key === 's' && doc._tab3EditMode) {
-            e.preventDefault();
-            const table = doc.getElementById('tab3-rooms-table');
-            const changes = {};
-            if (table) {
-                table.querySelectorAll('td[data-editable="true"]').forEach(td => {
-                    const orig = td.getAttribute('data-orig') || '';
-                    const cur = td.innerText.trim();
-                    if (cur !== orig) {
-                        const rid = td.getAttribute('data-room-id');
-                        const col = td.getAttribute('data-col');
-                        if (!changes[rid]) changes[rid] = {};
-                        changes[rid][col] = cur;
-                        td.setAttribute('data-orig', cur);
-                    }
-                });
-            }
-            setEditMode(false);
-            if (Object.keys(changes).length > 0 && typeof doc._tab3SendSave === 'function') {
-                doc._tab3SendSave(changes);
-            }
-        }
-    });
+    doc.addEventListener('keydown', handleKeydown);
 })();
 </script>
 </body>

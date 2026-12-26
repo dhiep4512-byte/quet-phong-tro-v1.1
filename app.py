@@ -1382,8 +1382,8 @@ if tab3.open is not False:
             for idx, row in enumerate(display_rows)
         )
         st.caption(
-            "💡 **Hướng dẫn sửa nhanh:** Nhấn phím **`x`** để mở khóa các ô trên bảng • "
-            "Nhấn phím **`Esc`** (khi đang gõ trong ô) rồi nhấn **`s`** để lưu và khóa lại."
+            "💡 **Hướng dẫn sửa nhanh:** Nhấn phím **`x`** (hoặc nút **🔓 Mở khóa sửa bảng** bên dưới bảng) để mở khóa các ô • "
+            "Nhấn phím **`Esc`** (khi đang gõ trong ô) rồi nhấn **`s`** (hoặc nút **💾 Lưu & khóa bảng**) để lưu và khóa lại."
         )
         st.markdown(
             "<div style='overflow-x:auto;border:1px solid #e2e8f0;border-radius:8px;'>"
